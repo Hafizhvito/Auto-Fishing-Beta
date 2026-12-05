@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Optional
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+
+
+@dataclass
+class RoiConfig:
+    """Region of Interest for the fishing track bar.
+
+    If `use_relative` is True, values are fractions (0.0..1.0) of the Roblox
+    client area (automatically works across resolutions & windowed/fullscreen).
+    If False, values are absolute screen pixels (set by manual calibration).
+    """
+
+    use_relative: bool = True
+    # Tight defaults matching all 7 Fisch rod tracks (Roblox client area)
+    rel_x1: float = 0.296
+    rel_y1: float = 0.816
+    rel_x2: float = 0.704
+    rel_y2: float = 0.878
+    # Absolute pixel coordinates (used when user calibrates manually with F2)
+    abs_left: int = 0
+    abs_top: int = 0
+    abs_width: int = 0
+    abs_height: int = 0
+
+
+@dataclass
+class AppConfig:
+    # Loop & timing
+    speed_preset: str = "medium"  # "turbo", "fast", "medium", "slow", "custom"
+    cast_hold_sec: float = 0.45
+    post_cast_delay_sec: float = 0.10
+    recast_delay_sec: float = 0.80
+    wait_timeout_sec: float = 6.0
+    reel_end_grace_sec: float = 0.45
+    target_fps: int = 100
+    max_catches: int = 0  # 0 = unlimited, >0 = stop automatically after N catches
+
+    # Auto-shake: "off", "navigation", "click"
+    auto_shake_mode: str = "off"
+    shake_interval_sec: float = 0.14
+    shake_nav_key: str = "\\"
+
+    # Reeling PD Controller (normalized coordinates 0.0..1.0)
+    kp: float = 2.6
+    kd: float = 0.38
+    fish_vel_weight: float = 0.65
+    deadband: float = 0.008
+    edge_snap_ratio: float = 0.45
+
+    # Anti-Perfect Catch: intentionally slip outside bar briefly once per catch
+    avoid_perfect_catch: bool = False
+
+    # Halibut Harpoon Auto-CRIT: shift bar under the golden (!) badge above the track
+    halibut_auto_crit: bool = False
+
+    # Detector mode: "normal_white" or "universal_skin"
+    detector_mode: str = "normal_white"
+
+    # ROI
+    roi: RoiConfig = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.roi is None:
+            self.roi = RoiConfig()
+        elif isinstance(self.roi, dict):
+            self.roi = RoiConfig(**self.roi)
+
+    def save(self, path: Optional[Path] = None) -> None:
+        target = path or CONFIG_PATH
+        data = asdict(self)
+        target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None) -> "AppConfig":
+        target = path or CONFIG_PATH
+        if not target.exists():
+            cfg = cls()
+            cfg.save(target)
+            return cfg
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            roi_data = raw.pop("roi", None)
+            valid_keys = cls.__dataclass_fields__.keys()
+            filtered = {k: v for k, v in raw.items() if k in valid_keys}
+            if isinstance(roi_data, dict):
+                roi_valid = RoiConfig.__dataclass_fields__.keys()
+                filtered["roi"] = RoiConfig(
+                    **{k: v for k, v in roi_data.items() if k in roi_valid}
+                )
+            return cls(**filtered)
+        except Exception:
+            cfg = cls()
+            cfg.save(target)
+            return cfg

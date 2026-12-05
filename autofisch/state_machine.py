@@ -1,0 +1,566 @@
+"""Continuous fishing state machine with live telemetry and zero disk writes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import threading
+import time
+from typing import Dict, Optional, Tuple
+
+import mss
+import numpy as np
+
+from .config import AppConfig
+from .controller import ControlOutput, ReelController
+from .detector import (
+    DetectionResult,
+    HalibutHarpoonDetector,
+    create_detector,
+    detect_halibut_exclamation,
+    detect_shake_button,
+)
+from .win32_utils import (
+    NAV_KEY_MAP,
+    VK_OEM_5,
+    VK_RETURN,
+    VK_S,
+    ensure_roblox_cast_ready,
+    find_roblox_client_rect,
+    get_primary_screen_size,
+    key_tap,
+    mouse_down,
+    mouse_up,
+    move_and_click,
+)
+
+
+class BotState(str, Enum):
+    STOPPED = "STOPPED"
+    PREVIEW = "PREVIEW"        # Monitor detection only (no clicks)
+    CASTING = "CASTING"
+    WAITING = "WAITING"        # Waiting for bite (+ optional Auto-Shake)
+    REELING = "REELING"
+    RECAST_DELAY = "RECAST_DELAY"
+
+
+@dataclass
+class BotTelemetry:
+    state: BotState = BotState.STOPPED
+    fps: float = 0.0
+    catches: int = 0
+    holding_mouse: bool = False
+    roi_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    roblox_found: bool = False
+    detection: DetectionResult = field(default_factory=DetectionResult)
+    control: Optional[ControlOutput] = None
+    message: str = "Siap. Tekan F1 untuk mulai."
+
+
+class FishingBot:
+    """Runs the fishing automation loop in a dedicated background thread."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self._detector = create_detector(config.detector_mode)
+        self._controller = ReelController(config)
+
+        self._lock = threading.Lock()
+        self._telemetry = BotTelemetry()
+        self._stop_event: threading.Event = threading.Event()
+        self._run_id: int = 0
+        self._thread: Optional[threading.Thread] = None
+
+        self._mode: str = "stopped"  # "stopped" | "auto" | "preview"
+        self._mouse_is_down: bool = False
+        self._nav_active: bool = False
+
+    # ------------------------------------------------------------------
+    # Public control API
+    # ------------------------------------------------------------------
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def get_telemetry(self) -> BotTelemetry:
+        with self._lock:
+            return BotTelemetry(
+                state=self._telemetry.state,
+                fps=self._telemetry.fps,
+                catches=self._telemetry.catches,
+                holding_mouse=self._telemetry.holding_mouse,
+                roi_rect=self._telemetry.roi_rect,
+                roblox_found=self._telemetry.roblox_found,
+                detection=self._telemetry.detection,
+                control=self._telemetry.control,
+                message=self._telemetry.message,
+            )
+
+    def start(self, preview_only: bool = False) -> None:
+        if self.is_running:
+            self.stop()
+        # Recreate detector in case user changed detector_mode in settings
+        self._detector = create_detector(self.config.detector_mode)
+        self._mode = "preview" if preview_only else "auto"
+        if not preview_only:
+            with self._lock:
+                # Reset catch counter automatically if previous run already hit its target
+                if self.config.max_catches > 0 and self._telemetry.catches >= self.config.max_catches:
+                    self._telemetry.catches = 0
+
+        # Give EVERY thread its own immutable stop_event + run_id so an old thread
+        # can NEVER survive a restart or overwrite telemetry (fixes PREVIEW<->REELING flicker!).
+        stop_ev = threading.Event()
+        with self._lock:
+            self._run_id += 1
+            run_id = self._run_id
+            self._stop_event = stop_ev
+
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(preview_only, stop_ev, run_id),
+            name=f"AutoFischLoop-{run_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._run_id += 1
+            stop_ev = self._stop_event
+        stop_ev.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._mode = "stopped"
+        self._safe_release_inputs(force_mouse_up=True)
+        self._set_telemetry(
+            state=BotState.STOPPED,
+            holding_mouse=False,
+            message="Berhenti. Tekan F1 untuk mulai lagi.",
+        )
+
+    def reset_catches(self) -> None:
+        with self._lock:
+            self._telemetry.catches = 0
+
+    def reload_detector(self) -> None:
+        """Hot-swap the active detector when user switches Profil Rod in GUI."""
+        new_det = create_detector(self.config.detector_mode)
+        with self._lock:
+            self._detector = new_det
+
+    # ------------------------------------------------------------------
+    # Safe Win32 input wrappers
+    # ------------------------------------------------------------------
+    def _set_mouse(self, hold: bool) -> None:
+        if hold and not self._mouse_is_down:
+            mouse_down()
+            self._mouse_is_down = True
+        elif not hold and self._mouse_is_down:
+            mouse_up()
+            self._mouse_is_down = False
+
+    def _exit_ui_navigation(self) -> None:
+        if self._nav_active:
+            nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
+            key_tap(nav_vk)
+            self._nav_active = False
+
+    def _safe_release_inputs(self, force_mouse_up: bool = False) -> None:
+        try:
+            if self._mouse_is_down or force_mouse_up:
+                mouse_up()
+            self._mouse_is_down = False
+            self._exit_ui_navigation()
+        except Exception:
+            self._mouse_is_down = False
+            self._nav_active = False
+
+    def _sleep_interruptible(self, seconds: float, stop_ev: threading.Event) -> bool:
+        """Sleep up to `seconds`, returning False early if stop was requested."""
+        if seconds <= 0:
+            return not stop_ev.is_set()
+        return not stop_ev.wait(timeout=seconds)
+
+    # ------------------------------------------------------------------
+    # ROI computation
+    # ------------------------------------------------------------------
+    def resolve_roi(self) -> Tuple[Dict[str, int], Optional[Tuple[int, int, int, int]]]:
+        """Return (mss monitor dict for track bar ROI, Roblox client rect or None)."""
+        roblox_rect = find_roblox_client_rect()
+        roi_cfg = self.config.roi
+
+        if not roi_cfg.use_relative and roi_cfg.abs_width >= 40 and roi_cfg.abs_height >= 12:
+            monitor = {
+                "left": int(roi_cfg.abs_left),
+                "top": int(roi_cfg.abs_top),
+                "width": int(roi_cfg.abs_width),
+                "height": int(roi_cfg.abs_height),
+            }
+            return monitor, roblox_rect
+
+        if roblox_rect is not None:
+            rx, ry, rw, rh = roblox_rect
+        else:
+            sw, sh = get_primary_screen_size()
+            rx, ry, rw, rh = 0, 0, sw, sh
+
+        left = int(rx + rw * roi_cfg.rel_x1)
+        top = int(ry + rh * roi_cfg.rel_y1)
+        width = max(40, int(rw * (roi_cfg.rel_x2 - roi_cfg.rel_x1)))
+        height = max(14, int(rh * (roi_cfg.rel_y2 - roi_cfg.rel_y1)))
+        return {"left": left, "top": top, "width": width, "height": height}, roblox_rect
+
+    def _grab_rgb(self, sct: mss.mss, region: Dict[str, int]) -> np.ndarray:
+        raw = sct.grab(region)
+        # mss returns BGRA uint8 buffer -> zero-copy view then slice BGR->RGB
+        arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
+        return arr[:, :, 2::-1]
+
+    def _set_telemetry(self, run_id: Optional[int] = None, **kwargs) -> None:
+        with self._lock:
+            if run_id is not None and run_id != self._run_id:
+                return
+            for k, v in kwargs.items():
+                setattr(self._telemetry, k, v)
+
+    # ------------------------------------------------------------------
+    # Main state-machine loop
+    # ------------------------------------------------------------------
+    def _run_loop(
+        self,
+        preview_only: bool,
+        stop_ev: threading.Event,
+        run_id: int,
+    ) -> None:
+        detector = self._detector
+        detector.reset()
+        self._controller.reset()
+
+        state = BotState.PREVIEW if preview_only else BotState.CASTING
+        state_entered = time.perf_counter()
+        last_seen_bar = 0.0
+        last_seen_fish = 0.0
+        confirm_frames = 0
+        last_shake_time = 0.0
+        fps_frames = 0
+        fps_t0 = time.perf_counter()
+        fps_val = 0.0
+
+        try:
+            mss_cls = getattr(mss, "MSS", mss.mss)
+            with mss_cls() as sct:
+                while not stop_ev.is_set():
+                    loop_t0 = time.perf_counter()
+                    # Support live hot-swap of Profil Rod while Preview/Auto is running
+                    with self._lock:
+                        cur_det = self._detector
+                    if cur_det is not detector:
+                        detector = cur_det
+                        detector.reset()
+                        self._controller.reset()
+
+                    roi_mon, roblox_rect = self.resolve_roi()
+                    roi_tuple = (
+                        roi_mon["left"],
+                        roi_mon["top"],
+                        roi_mon["width"],
+                        roi_mon["height"],
+                    )
+
+                    # Frame capture + detection (in RAM only, zero disk usage).
+                    # If the active detector or Halibut Auto-CRIT needs the strip above
+                    # the track, capture both in ONE single fast BitBlt call!
+                    want_above = detector.needs_above_strip or self.config.halibut_auto_crit
+                    above_rgb: Optional[np.ndarray] = None
+                    try:
+                        if want_above:
+                            strip_h = max(24, int(roi_mon["height"] * 1.08))
+                            comb_top = max(0, roi_mon["top"] - strip_h)
+                            actual_above_h = roi_mon["top"] - comb_top
+                            comb_mon = {
+                                "left": roi_mon["left"],
+                                "top": comb_top,
+                                "width": roi_mon["width"],
+                                "height": actual_above_h + roi_mon["height"],
+                            }
+                            comb_rgb = self._grab_rgb(sct, comb_mon)
+                            above_rgb = comb_rgb[:actual_above_h, :, :] if actual_above_h >= 8 else None
+                            frame_rgb = comb_rgb[actual_above_h:, :, :]
+                        else:
+                            frame_rgb = self._grab_rgb(sct, roi_mon)
+                    except Exception:
+                        # Handle transient capture hiccup (e.g., window resize/minimize)
+                        if not self._sleep_interruptible(0.15, stop_ev):
+                            break
+                        continue
+
+                    if stop_ev.is_set():
+                        break
+
+                    det = detector.detect(frame_rgb, above_strip_rgb=above_rgb)
+
+                    # Optional fallback (!) scan when using a generic detector with Auto-CRIT
+                    if (
+                        self.config.halibut_auto_crit
+                        and det.excl_x is None
+                        and not isinstance(detector, HalibutHarpoonDetector)
+                        and above_rgb is not None
+                        and (det.active or preview_only)
+                    ):
+                        det.excl_x = detect_halibut_exclamation(above_rgb, det.fish_x)
+
+                    now = time.perf_counter()
+
+                    # FPS counter
+                    fps_frames += 1
+                    if now - fps_t0 >= 0.5:
+                        fps_val = fps_frames / (now - fps_t0)
+                        fps_frames = 0
+                        fps_t0 = now
+
+                    # ------------------------------------------------------
+                    # Mode 1: PREVIEW ONLY (monitor detection without input)
+                    # ------------------------------------------------------
+                    if preview_only:
+                        msg = (
+                            "Preview: Bar terdeteksi!"
+                            if (det.fish_detected and det.bar_detected)
+                            else "Preview: Menunggu minigame muncul..."
+                        )
+                        self._set_telemetry(
+                            run_id=run_id,
+                            state=BotState.PREVIEW,
+                            fps=fps_val,
+                            holding_mouse=False,
+                            roi_rect=roi_tuple,
+                            roblox_found=roblox_rect is not None,
+                            detection=det,
+                            control=None,
+                            message=msg,
+                        )
+                        self._pace_loop(loop_t0)
+                        continue
+
+                    # ------------------------------------------------------
+                    # Mode 2: FULL AUTOMATION STATE MACHINE
+                    # ------------------------------------------------------
+                    if state == BotState.CASTING:
+                        self._safe_release_inputs()
+                        detector.reset()
+                        self._controller.reset()
+
+                        # If user already triggered minigame manually, jump straight to reeling
+                        if det.fish_detected and det.bar_detected:
+                            state = BotState.REELING
+                            state_entered = now
+                            last_seen_bar = now
+                            last_seen_fish = now
+                            continue
+
+                        # Make sure Roblox is focused & cursor isn't hovering over our own GUI
+                        ensure_roblox_cast_ready(roblox_rect)
+
+                        self._set_telemetry(
+                            run_id=run_id,
+                            state=BotState.CASTING,
+                            fps=fps_val,
+                            holding_mouse=True,
+                            roi_rect=roi_tuple,
+                            roblox_found=roblox_rect is not None,
+                            detection=det,
+                            control=None,
+                            message=f"Casting ({self.config.cast_hold_sec:.2f}s)...",
+                        )
+                        self._set_mouse(True)
+                        if not self._sleep_interruptible(self.config.cast_hold_sec, stop_ev):
+                            break
+                        self._set_mouse(False)
+                        if not self._sleep_interruptible(self.config.post_cast_delay_sec, stop_ev):
+                            break
+
+                        state = BotState.WAITING
+                        state_entered = time.perf_counter()
+                        confirm_frames = 0
+                        last_shake_time = 0.0
+                        continue
+
+                    elif state == BotState.WAITING:
+                        # Require 2 consecutive frames with fish + bar to enter REELING
+                        if det.fish_detected and det.bar_detected:
+                            confirm_frames += 1
+                            if confirm_frames >= 2:
+                                self._exit_ui_navigation()
+                                detector.reset()
+                                self._controller.reset()
+                                state = BotState.REELING
+                                state_entered = now
+                                last_seen_bar = now
+                                last_seen_fish = now
+                                continue
+                        else:
+                            confirm_frames = 0
+
+                        # Optional Auto-Shake (off by default for 100% lure rods)
+                        shake_mode = self.config.auto_shake_mode
+                        if shake_mode == "navigation":
+                            if not self._nav_active and (now - state_entered) > 0.25:
+                                nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
+                                key_tap(nav_vk)
+                                self._nav_active = True
+                                last_shake_time = now
+                            elif self._nav_active and (now - last_shake_time) >= self.config.shake_interval_sec:
+                                key_tap(VK_S, hold_sec=0.015)
+                                key_tap(VK_RETURN, hold_sec=0.015)
+                                last_shake_time = now
+                        elif shake_mode == "click":
+                            if (now - last_shake_time) >= max(0.18, self.config.shake_interval_sec):
+                                if roblox_rect is not None:
+                                    rx, ry, rw, rh = roblox_rect
+                                else:
+                                    sw, sh = get_primary_screen_size()
+                                    rx, ry, rw, rh = 0, 0, sw, sh
+                                full_mon = {"left": rx, "top": ry, "width": rw, "height": rh}
+                                full_rgb = self._grab_rgb(sct, full_mon)
+                                pos = detect_shake_button(full_rgb)
+                                if pos is not None:
+                                    move_and_click(rx + pos[0], ry + pos[1])
+                                last_shake_time = now
+
+                        # Timeout failsafe -> recast
+                        elapsed_wait = now - state_entered
+                        if elapsed_wait >= self.config.wait_timeout_sec:
+                            self._exit_ui_navigation()
+                            state = BotState.CASTING
+                            state_entered = now
+                            self._set_telemetry(
+                                run_id=run_id,
+                                state=BotState.CASTING,
+                                message="Timeout menunggu ikan, recast otomatis...",
+                            )
+                            continue
+
+                        wait_label = (
+                            f"Menunggu ikan ({elapsed_wait:.1f}s)"
+                            if shake_mode == "off"
+                            else f"Auto-Shake [{shake_mode}] ({elapsed_wait:.1f}s)"
+                        )
+                        self._set_telemetry(
+                            run_id=run_id,
+                            state=BotState.WAITING,
+                            fps=fps_val,
+                            holding_mouse=False,
+                            roi_rect=roi_tuple,
+                            roblox_found=roblox_rect is not None,
+                            detection=det,
+                            control=None,
+                            message=wait_label,
+                        )
+
+                    elif state == BotState.REELING:
+                        if det.fish_detected:
+                            last_seen_fish = now
+                        if det.active or det.bar_detected:
+                            last_seen_bar = now
+
+                        # End quickly (~0.45s) when both fish & bar disappear cleanly;
+                        # allow slightly longer (~0.95s) if bar is still visible during a slash.
+                        both_gone = (now - last_seen_bar) >= self.config.reel_end_grace_sec
+                        fish_gone_long = (now - last_seen_fish) >= max(0.95, self.config.reel_end_grace_sec)
+
+                        if not both_gone and not fish_gone_long:
+                            ctrl = self._controller.update(det, now)
+                            # Display confirmed/held (!) drop-zone marker only when Auto-CRIT is on
+                            if self.config.halibut_auto_crit:
+                                det.excl_x = self._controller._active_excl_x
+                            else:
+                                det.excl_x = None
+                            self._set_mouse(ctrl.hold_mouse)
+                            if ctrl.breaking_perfect:
+                                reel_msg = "Anti-Perfect: sengaja keluar bar sebentar..."
+                            elif ctrl.chasing_crit:
+                                reel_msg = "Halibut CRIT (!): tahan bar sampai panah jatuh!"
+                            else:
+                                reel_msg = "Reeling aktif (tracking ikan)..."
+                            self._set_telemetry(
+                                run_id=run_id,
+                                state=BotState.REELING,
+                                fps=fps_val,
+                                holding_mouse=ctrl.hold_mouse,
+                                roi_rect=roi_tuple,
+                                roblox_found=roblox_rect is not None,
+                                detection=det,
+                                control=ctrl,
+                                message=reel_msg,
+                            )
+                        else:
+                            # Minigame ended cleanly
+                            self._set_mouse(False)
+                            with self._lock:
+                                self._telemetry.catches += 1
+                                total_catches = self._telemetry.catches
+
+                            # Check target catch limit (0 = unlimited)
+                            limit = int(self.config.max_catches)
+                            if limit > 0 and total_catches >= limit:
+                                self._mode = "stopped"
+                                self._set_telemetry(
+                                    run_id=run_id,
+                                    state=BotState.STOPPED,
+                                    holding_mouse=False,
+                                    message=f"Target {limit}x mancing tercapai! Bot berhenti otomatis.",
+                                )
+                                break
+
+                            state = BotState.RECAST_DELAY
+                            state_entered = now
+                            continue
+
+                    elif state == BotState.RECAST_DELAY:
+                        self._set_mouse(False)
+                        delay = max(0.0, float(self.config.recast_delay_sec))
+                        self._set_telemetry(
+                            run_id=run_id,
+                            state=BotState.RECAST_DELAY,
+                            fps=fps_val,
+                            holding_mouse=False,
+                            roi_rect=roi_tuple,
+                            roblox_found=roblox_rect is not None,
+                            detection=det,
+                            control=None,
+                            message=(
+                                "Selesai! Langsung recast..."
+                                if delay <= 0.01
+                                else f"Selesai! Jeda recast {delay:.2f}s..."
+                            ),
+                        )
+                        if not self._sleep_interruptible(delay, stop_ev):
+                            break
+                        state = BotState.CASTING
+                        state_entered = time.perf_counter()
+                        continue
+
+                    self._pace_loop(loop_t0)
+        except Exception as exc:
+            self._mode = "stopped"
+            self._set_telemetry(
+                run_id=run_id,
+                state=BotState.STOPPED,
+                holding_mouse=False,
+                message=f"Error: {exc}",
+            )
+        finally:
+            if not preview_only:
+                self._safe_release_inputs()
+
+    def _pace_loop(self, loop_t0: float) -> None:
+        target_dt = 1.0 / max(20, int(self.config.target_fps))
+        elapsed = time.perf_counter() - loop_t0
+        rem = target_dt - elapsed
+        if rem > 0.001:
+            time.sleep(rem)

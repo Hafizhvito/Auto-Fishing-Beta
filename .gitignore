@@ -1,0 +1,21 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local user settings & temporary calibration recordings
+config.json
+temp_captures/
+video/
+*.mp4
+*.mkv
+*.avi
+*.npz
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
