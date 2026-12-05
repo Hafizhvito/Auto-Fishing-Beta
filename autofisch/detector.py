@@ -1774,6 +1774,267 @@ class MasterlineDetector(BarDetector):
         )
 
 
+class BladeOfGlorpDetector(BarDetector):
+    """Dedicated detector for Blade Of Glorp (Default & Mastery).
+
+    Calibrated & verified across 1,100 recorded 1080p frames covering both
+    Mastery and Non-Mastery catches, including massive neon yellow-lime and
+    purple-green passive laser slashes and passive-proc white-lime flashes.
+
+    - Player bar: solid lime-to-chartreuse horizontal gradient inside the track
+      rows (RGB ~[158,217,118] -> [218,252,112]), plus brief bright pastel flash
+      frames (~[220,245,175]). Immune to neon slashes & idle text.
+    - Fish indicator: crisp 7-9px full-height dark-olive vertical pill
+      (~[86,107,60] inside bar) with protruding cap + lime-green fish icon
+      directly above the pill (for rock-solid tracking even outside the bar).
+    """
+
+    needs_above_strip: bool = True
+
+    def __init__(self) -> None:
+        self._last_fish_x: Optional[float] = None
+        self._last_bar_center: Optional[float] = None
+        self._last_bar_width: Optional[float] = None
+        self._fish_miss_streak: int = 0
+
+    def reset(self) -> None:
+        self._last_fish_x = None
+        self._last_bar_center = None
+        self._last_bar_width = None
+        self._fish_miss_streak = 0
+
+    def detect(
+        self,
+        frame_rgb: np.ndarray,
+        above_strip_rgb: Optional[np.ndarray] = None,
+    ) -> DetectionResult:
+        h, w, _ = frame_rgb.shape
+        if h < 12 or w < 60:
+            return DetectionResult()
+
+        # Track vertical band inside the live ROI (~34%..90% of ROI height)
+        ty1 = max(0, int(h * 0.34))
+        ty2 = min(h, max(ty1 + 6, int(h * 0.90)))
+        band = frame_rgb[ty1:ty2]
+        r = band[:, :, 0].astype(np.int16)
+        g = band[:, :, 1].astype(np.int16)
+        b = band[:, :, 2].astype(np.int16)
+
+        # ------------------------------------------------------------------
+        # 1. Detect solid lime-chartreuse player bar (rejects neon slashes!)
+        # ------------------------------------------------------------------
+        lime_std = (
+            (g >= 195)
+            & (r >= 135) & (r <= 238)
+            & (b >= 78) & (b <= 155)
+            & ((g - r) >= 16)
+            & ((r - b) >= 22)
+        )
+        # Brief passive-proc bright pastel-lime flash (~2 frames)
+        lime_flash = (
+            (g >= 232)
+            & (r >= 192) & (r <= 238)
+            & (b >= 145) & (b <= 218)
+            & ((g - r) >= 12)
+            & ((r - b) >= 14)
+        )
+        lime_mask = lime_std | lime_flash
+        col_lime = lime_mask.mean(axis=0)
+
+        bar_col_mask = col_lime >= 0.45
+        # Bridge narrow internal fish pill (~7-10px) and arrow overlays
+        gap_bridge = max(14, int(w * 0.026))
+        bridged = NormalWhiteBarDetector._bridge_small_gaps(bar_col_mask, gap_bridge)
+        runs = NormalWhiteBarDetector._find_contiguous_runs(bridged)
+
+        min_w_px = max(36, int(w * 0.07))
+        max_w_px = int(w * 0.88)
+        best_run: Optional[Tuple[int, int]] = None
+        best_score = -1.0
+        for rs, re in runs:
+            rw = re - rs + 1
+            if rw < min_w_px or rw > max_w_px:
+                continue
+            # Solid rectangular bar has very high vertical fill across its width
+            fill = float(np.percentile(col_lime[rs : re + 1], 70))
+            if fill < 0.72:
+                continue
+            mean_fill = float(col_lime[rs : re + 1].mean())
+            if mean_fill < 0.62:
+                continue
+            sc = rw * mean_fill
+            if sc > best_score:
+                best_score = sc
+                best_run = (rs, re)
+
+        if best_run is None:
+            self._fish_miss_streak += 1
+            return DetectionResult()
+
+        bl, br = best_run
+        bar_left = bl / float(w - 1)
+        bar_right = br / float(w - 1)
+        bar_center = 0.5 * (bar_left + bar_right)
+        bar_width = max(0.05, bar_right - bar_left)
+
+        # ------------------------------------------------------------------
+        # 2. Detect fish vertical pill:
+        #    Stage A: full-height dark-olive pill cutting cleanly through bar
+        # ------------------------------------------------------------------
+        fish_x: Optional[float] = None
+        fish_conf = 0.0
+
+        # Pill inside bar is solid dark olive (~RGB 86,107,60) spanning >=72% of bar height
+        # (internal <- / -> arrows only span ~35% of height and are much brighter!)
+        pill_mask = (
+            (~lime_mask)
+            & (r >= 25) & (r <= 140)
+            & (g >= 35) & (g <= 160)
+            & (b >= 20) & (b <= 115)
+            & ((g - r) >= -4)
+            & ((g - b) >= 8)
+        )
+        col_pill = pill_mask.mean(axis=0)
+        in_slice = col_pill[bl : br + 1]
+        in_mask = in_slice >= 0.68
+        in_runs = NormalWhiteBarDetector._find_contiguous_runs(in_mask)
+
+        # Collect valid narrow pill runs (width 3..16 px at 1080p, scaled by w)
+        max_pill_w = max(14, int(w * 0.022))
+        candidates: list[Tuple[float, float]] = []
+        for ps, pe in in_runs:
+            pw = pe - ps + 1
+            if 2 <= pw <= max_pill_w:
+                cx_px = bl + 0.5 * (ps + pe)
+                cx_norm = cx_px / float(w - 1)
+                strength = float(in_slice[ps : pe + 1].mean())
+                candidates.append((cx_norm, strength))
+
+        if candidates:
+            if len(candidates) == 1 or self._last_fish_x is None:
+                best_c = max(candidates, key=lambda c: c[1])
+            else:
+                best_c = max(
+                    candidates,
+                    key=lambda c: c[1] - 0.5 * abs(c[0] - self._last_fish_x),
+                )
+            fish_x, fish_conf = best_c[0], min(1.0, best_c[1])
+
+        # ------------------------------------------------------------------
+        #    Stage B: fish OUTSIDE the lime bar (on dark track, e.g. Anti-Perfect
+        #    or fast jump) -> detect protruding pill cap + lime fish icon above!
+        # ------------------------------------------------------------------
+        if fish_x is None:
+            # Combine bottom of above_strip (if available) with top 30% of ROI
+            top_roi = frame_rgb[: max(6, int(h * 0.30))]
+            if above_strip_rgb is not None and above_strip_rgb.shape[1] == w:
+                ab_h = min(above_strip_rgb.shape[0], max(12, int(h * 0.35)))
+                icon_band = np.concatenate([above_strip_rgb[-ab_h:], top_roi], axis=0)
+            else:
+                icon_band = top_roi
+
+            ir = icon_band[:, :, 0].astype(np.int16)
+            ig = icon_band[:, :, 1].astype(np.int16)
+            ib = icon_band[:, :, 2].astype(np.int16)
+            # Pastel lime fish icon silhouette perched right above the pill
+            icon_mask = (
+                (ig >= 135)
+                & (ir >= 90) & (ir <= 218)
+                & (ib >= 60) & (ib <= 165)
+                & ((ig - ir) >= 14)
+                & ((ig - ib) >= 22)
+            )
+            ic_col = icon_mask.sum(axis=0).astype(np.float32)
+
+            # Protruding dark pill top cap in rows ~20%..30% of ROI height
+            cap_y1 = max(0, int(h * 0.19))
+            cap_y2 = max(cap_y1 + 2, int(h * 0.30))
+            cap = frame_rgb[cap_y1:cap_y2]
+            cr = cap[:, :, 0].astype(np.int16)
+            cg = cap[:, :, 1].astype(np.int16)
+            cb = cap[:, :, 2].astype(np.int16)
+            cap_dark = (
+                (cr >= 25) & (cr <= 85)
+                & (cg >= 32) & (cg <= 98)
+                & (cb >= 25) & (cb <= 85)
+                & (cg >= cr - 2)
+            ).mean(axis=0).astype(np.float32)
+
+            win = max(11, int(w * 0.024))
+            cs_ic = np.pad(ic_col, (win // 2, win - 1 - win // 2), mode="constant")
+            cs_ic = np.pad(cs_ic, (1, 0)).cumsum()
+            ic_win = cs_ic[win:] - cs_ic[:-win]
+
+            # Narrow 5px box filter on protruding cap
+            k5 = 5
+            p_cap = np.pad(cap_dark, (2, 2), mode="constant")
+            cap_s = np.convolve(p_cap, np.ones(k5, dtype=np.float32) / k5, mode="valid")
+
+            # Score columns outside bar (and slightly overlapping bar edges)
+            combined = ic_win * (0.45 + 0.85 * cap_s)
+            # Ignore far 1.5% border margins
+            em = max(4, int(w * 0.015))
+            combined[:em] = 0.0
+            combined[-em:] = 0.0
+
+            best_x = int(np.argmax(combined))
+            min_icon_sum = max(35.0, float(icon_band.shape[0]) * 1.8)
+            if float(ic_win[best_x]) >= min_icon_sum:
+                # If protruding cap sits right under the tilted fish icon (offset ~-6px),
+                # refine to the exact cap center for sub-pixel precision!
+                search_l = max(em, best_x - max(10, int(w * 0.018)))
+                search_r = min(w - em, best_x + max(6, int(w * 0.010)))
+                cap_sub = cap_s[search_l : search_r + 1]
+                if len(cap_sub) and float(cap_sub.max()) >= 0.55:
+                    refined_x = search_l + int(np.argmax(cap_sub))
+                    fish_x = refined_x / float(w - 1)
+                else:
+                    # Tilted 45-deg fish icon leans ~0.8% right of the vertical pill
+                    fish_x = max(0.0, min(1.0, best_x / float(w - 1) - 0.008))
+                fish_conf = min(0.95, float(ic_win[best_x]) / (min_icon_sum * 3.0))
+
+        if fish_x is None:
+            self._fish_miss_streak += 1
+            if self._last_fish_x is not None and self._fish_miss_streak <= 4:
+                return DetectionResult(
+                    active=True,
+                    fish_detected=False,
+                    bar_detected=True,
+                    fish_x=self._last_fish_x,
+                    bar_left=bar_left,
+                    bar_right=bar_right,
+                    bar_center=bar_center,
+                    bar_width=bar_width,
+                    fish_confidence=0.25,
+                )
+            return DetectionResult(
+                active=True,
+                fish_detected=False,
+                bar_detected=True,
+                bar_left=bar_left,
+                bar_right=bar_right,
+                bar_center=bar_center,
+                bar_width=bar_width,
+            )
+
+        self._last_fish_x = fish_x
+        self._last_bar_center = bar_center
+        self._last_bar_width = bar_width
+        self._fish_miss_streak = 0
+
+        return DetectionResult(
+            active=True,
+            fish_detected=True,
+            bar_detected=True,
+            fish_x=fish_x,
+            bar_left=bar_left,
+            bar_right=bar_right,
+            bar_center=bar_center,
+            bar_width=bar_width,
+            fish_confidence=fish_conf,
+        )
+
+
 def create_detector(mode: str = "normal_white") -> BarDetector:
     """Factory for bar detectors (normal, verified rod profiles, or universal)."""
     if mode == "normal_white":
@@ -1786,6 +2047,8 @@ def create_detector(mode: str = "normal_white") -> BarDetector:
         return OlympianGodbreakerDetector()
     if mode == "masterline":
         return MasterlineDetector()
+    if mode == "blade_of_glorp":
+        return BladeOfGlorpDetector()
     if mode in ("olympian", "halibut", "angel_gold", "skeleton_bone", "nova_guitar", "paradise"):
         return ColorProfileBarDetector(mode)
     if mode == "universal_skin":

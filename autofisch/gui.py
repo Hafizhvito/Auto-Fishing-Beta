@@ -39,7 +39,7 @@ PID_PRESETS = {
 
 # (key, label): (cast_hold, recast_delay, wait_timeout, post_cast, reel_grace)
 SPEED_PRESETS = {
-    "turbo": ("Turbo (Ultra Cepat)", (0.12, 0.35, 3.5, 0.05, 0.35)),
+    "turbo": ("Turbo (Ultra Cepat)", (0.16, 0.48, 3.5, 0.06, 0.35)),
     "fast": ("Fast (Ngebut / Lure 100%)", (0.18, 0.55, 4.0, 0.08, 0.40)),
     "medium": ("Medium (Seimbang)", (0.45, 0.80, 6.0, 0.10, 0.45)),
     "slow": ("Slow (Santai / Anti-Lag)", (0.75, 1.25, 10.0, 0.15, 0.60)),
@@ -60,6 +60,7 @@ DETECTOR_LABELS = {
     "halibut_harpoon": "Halibut Harpoon (All Skins + CRIT !)",
     "olympian_godbreaker": "Olympian Godbreaker (Default / Angel's)",
     "masterline": "Masterline (Default / Lucis Seraphim)",
+    "blade_of_glorp": "Blade Of Glorp (Default / Mastery)",
     "universal_skin": "Universal / Auto",
 }
 DETECTOR_LABEL_TO_KEY = {v: k for k, v in DETECTOR_LABELS.items()}
@@ -69,6 +70,7 @@ DETECTOR_NOTES = {
     "halibut_harpoon": "Note: Support Default (Biru), Pufferfish (Emas), Krakenling & Mastery (Hijau).",
     "olympian_godbreaker": "Note: Support Default (Bar Putih) & Angel's Minigame (Silver-Putih).",
     "masterline": "Note: Support Default (Pastel Cream-Cyan) & Sanctuarium Lucis Seraphim (Emas).",
+    "blade_of_glorp": "Note: Support Default & Mastery (bar lime-hijau, kebal efek slash laser).",
 }
 
 

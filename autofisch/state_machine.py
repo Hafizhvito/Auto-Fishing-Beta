@@ -24,6 +24,8 @@ from .win32_utils import (
     NAV_KEY_MAP,
     VK_OEM_5,
     VK_RETURN,
+    begin_high_res_timer,
+    end_high_res_timer,
     ensure_roblox_cast_ready,
     find_roblox_client_rect,
     get_primary_screen_size,
@@ -166,13 +168,31 @@ class FishingBot:
             mouse_up()
             self._mouse_is_down = False
 
-    def _exit_ui_navigation(self) -> None:
+    def _force_reclick_mouse(
+        self,
+        hold: bool,
+        roblox_rect: Optional[Tuple[int, int, int, int]],
+    ) -> None:
+        """Recover when Roblox swallowed a mouse_down/up edge or cursor left Roblox."""
+        ensure_roblox_cast_ready(roblox_rect)
+        if hold:
+            mouse_up()
+            time.sleep(0.012)
+            mouse_down()
+            self._mouse_is_down = True
+        else:
+            mouse_up()
+            self._mouse_is_down = False
+
+    def _exit_ui_navigation(self) -> bool:
+        was_active = self._nav_active
         if self._nav_active:
             nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
             key_tap(nav_vk, hold_sec=0.030)
             self._nav_active = False
         self._nav_last_toggle_t = 0.0
         self._nav_recovery_count = 0
+        return was_active
 
     def _nav_shake_step(
         self,
@@ -305,7 +325,13 @@ class FishingBot:
         fps_frames = 0
         fps_t0 = time.perf_counter()
         fps_val = 0.0
+        # Stuck-at-edge / dropped-click watchdog state during REELING
+        stuck_hold_val: Optional[bool] = None
+        stuck_since_t: float = 0.0
+        stuck_start_bar: Optional[float] = None
+        last_reclick_t: float = 0.0
 
+        begin_high_res_timer()
         try:
             mss_cls = getattr(mss, "MSS", mss.mss)
             with mss_cls() as sct:
@@ -411,6 +437,11 @@ class FishingBot:
 
                         # If user already triggered minigame manually, jump straight to reeling
                         if det.fish_detected and det.bar_detected:
+                            ensure_roblox_cast_ready(roblox_rect)
+                            mouse_up()
+                            self._mouse_is_down = False
+                            stuck_hold_val = None
+                            stuck_start_bar = None
                             state = BotState.REELING
                             state_entered = now
                             last_seen_bar = now
@@ -449,13 +480,24 @@ class FishingBot:
                         if det.fish_detected and det.bar_detected:
                             confirm_frames += 1
                             if confirm_frames >= 2:
-                                self._exit_ui_navigation()
+                                exited_nav = self._exit_ui_navigation()
+                                if exited_nav:
+                                    # Brief settle pause so Roblox finishes closing UI Nav
+                                    # before the first REELING mouse_down() fires
+                                    if not self._sleep_interruptible(0.04, stop_ev):
+                                        break
+                                ensure_roblox_cast_ready(roblox_rect)
+                                mouse_up()
+                                self._mouse_is_down = False
                                 detector.reset()
                                 self._controller.reset()
+                                stuck_hold_val = None
+                                stuck_start_bar = None
                                 state = BotState.REELING
-                                state_entered = now
-                                last_seen_bar = now
-                                last_seen_fish = now
+                                now_enter = time.perf_counter()
+                                state_entered = now_enter
+                                last_seen_bar = now_enter
+                                last_seen_fish = now_enter
                                 continue
                         else:
                             confirm_frames = 0
@@ -516,10 +558,13 @@ class FishingBot:
                         if det.active or det.bar_detected:
                             last_seen_bar = now
 
-                        # End quickly (~0.45s) when both fish & bar disappear cleanly;
-                        # allow slightly longer (~0.95s) if bar is still visible during a slash.
+                        # End quickly (~0.35-0.45s) when both fish & bar disappear cleanly;
+                        # allow a short extra grace (+0.25s, min 0.60s) if bar lingers
+                        # during a mid-reel slash without adding huge post-catch stalls.
                         both_gone = (now - last_seen_bar) >= self.config.reel_end_grace_sec
-                        fish_gone_long = (now - last_seen_fish) >= max(0.95, self.config.reel_end_grace_sec)
+                        fish_gone_long = (now - last_seen_fish) >= max(
+                            0.60, self.config.reel_end_grace_sec + 0.25
+                        )
 
                         if not both_gone and not fish_gone_long:
                             ctrl = self._controller.update(det, now)
@@ -529,7 +574,54 @@ class FishingBot:
                             else:
                                 det.excl_x = None
                             self._set_mouse(ctrl.hold_mouse)
-                            if ctrl.breaking_perfect:
+
+                            # Safe stuck-at-edge watchdog (ONLY triggers if bar is truly
+                            # motionless while fish is clearly outside the bar for 0.35s!)
+                            reclicked = False
+                            if (
+                                det.bar_detected
+                                and det.fish_detected
+                                and det.bar_center is not None
+                                and det.fish_x is not None
+                            ):
+                                bc = det.bar_center
+                                bw = det.bar_width if det.bar_width is not None else 0.14
+                                fish_outside_bar = abs(det.fish_x - bc) > (bw * 0.45)
+                                at_right_wall = bc >= (1.0 - bw * 0.5 - 0.035)
+                                at_left_wall = bc <= (bw * 0.5 + 0.035)
+                                can_move = (
+                                    (ctrl.hold_mouse and not at_right_wall)
+                                    or ((not ctrl.hold_mouse) and not at_left_wall)
+                                )
+                                if (
+                                    not fish_outside_bar
+                                    or not can_move
+                                    or stuck_hold_val != ctrl.hold_mouse
+                                    or stuck_start_bar is None
+                                ):
+                                    stuck_hold_val = ctrl.hold_mouse
+                                    stuck_since_t = now
+                                    stuck_start_bar = bc
+                                else:
+                                    moved_ok = (
+                                        (bc > stuck_start_bar + 0.015)
+                                        if ctrl.hold_mouse
+                                        else (bc < stuck_start_bar - 0.015)
+                                    )
+                                    if moved_ok:
+                                        stuck_since_t = now
+                                        stuck_start_bar = bc
+                                    elif (now - stuck_since_t) >= 0.35 and (now - last_reclick_t) >= 0.45:
+                                        self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
+                                        self._controller._bar_vel = 0.0
+                                        stuck_since_t = now
+                                        stuck_start_bar = bc
+                                        last_reclick_t = now
+                                        reclicked = True
+
+                            if reclicked:
+                                reel_msg = "Re-sync klik otomatis (bar sempat stuck)..."
+                            elif ctrl.breaking_perfect:
                                 reel_msg = "Anti-Perfect: sengaja keluar bar sebentar..."
                             elif ctrl.chasing_crit:
                                 reel_msg = "Halibut CRIT (!): tahan bar sampai panah jatuh!"
@@ -605,6 +697,7 @@ class FishingBot:
         finally:
             if not preview_only:
                 self._safe_release_inputs()
+            end_high_res_timer()
 
     def _pace_loop(self, loop_t0: float) -> None:
         target_dt = 1.0 / max(20, int(self.config.target_fps))

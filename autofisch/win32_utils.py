@@ -12,6 +12,28 @@ import time
 from typing import Optional, Tuple
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+try:
+    _winmm = ctypes.WinDLL("winmm")
+except Exception:
+    _winmm = None
+
+
+def begin_high_res_timer() -> None:
+    """Request 1ms Windows timer resolution for smooth loop pacing on laptops."""
+    if _winmm is not None:
+        try:
+            _winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+
+
+def end_high_res_timer() -> None:
+    """Release 1ms Windows timer resolution request."""
+    if _winmm is not None:
+        try:
+            _winmm.timeEndPeriod(1)
+        except Exception:
+            pass
 
 # DPI awareness constants
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
@@ -279,6 +301,11 @@ def mouse_down() -> None:
 
 def mouse_up() -> None:
     _send_mouse(MOUSEEVENTF_LEFTUP)
+
+
+def is_lmb_physically_down() -> bool:
+    """Return True if Windows currently reports Left Mouse Button as held down."""
+    return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
 
 
 def move_and_click(x: int, y: int, hold_sec: float = 0.025) -> None:

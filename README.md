@@ -13,6 +13,7 @@ Built with pure **NumPy + MSS + Win32 API + Tkinter** — no OpenCV, no PyTorch,
   - `Halibut Harpoon (All Skins + CRIT !)` — Default (Blue), Pufferfish (Gold), Flak Krakenling & Mastery (Green) + **Auto-CRIT `(!)`** with falling-arrow hold memory
   - `Olympian Godbreaker (Default / Angel's)` — Default & Angel's Minigame
   - `Masterline (Default / Lucis Seraphim)` — Default (Pastel Cream-Cyan) & Sanctuarium Lucis Seraphim
+  - `Blade Of Glorp (Default / Mastery)` — lime-chartreuse bar + dark-olive pill tracking (immune to neon laser slashes)
   - `Universal / Auto` — general fallback for other skinned rods
 - **Flexible Automation Controls:**
   - Speed presets (`Turbo`, `Fast`, `Medium`, `Slow`, `Custom`)

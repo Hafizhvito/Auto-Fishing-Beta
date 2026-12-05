@@ -1,8 +1,9 @@
-"""PD + physics-aware reeling controller for Fisch."""
+"""Physics-aware PD reeling controller for Fisch."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional
 
 from .config import AppConfig
@@ -32,10 +33,11 @@ class ReelController:
         self.config = config
         self._prev_bar: Optional[float] = None
         self._prev_fish: Optional[float] = None
-        self._prev_t: Optional[float] = None
+        self._prev_fresh_t: Optional[float] = None
         self._bar_vel: float = 0.0
         self._fish_vel: float = 0.0
         self._holding: bool = False
+        self._last_flip_t: float = -1.0
 
         # Anti-Perfect Catch state (resets every catch)
         self._reel_start_t: Optional[float] = None
@@ -58,10 +60,11 @@ class ReelController:
     def reset(self) -> None:
         self._prev_bar = None
         self._prev_fish = None
-        self._prev_t = None
+        self._prev_fresh_t = None
         self._bar_vel = 0.0
         self._fish_vel = 0.0
         self._holding = False
+        self._last_flip_t = -1.0
         self._reel_start_t = None
         self._perfect_broken = False
         self._break_start_t = None
@@ -93,25 +96,47 @@ class ReelController:
                 signal=0.0,
             )
 
-        # Estimate smoothed velocities (EMA low-pass filter suppresses pixel jitter)
-        if self._prev_t is not None:
-            dt = now - self._prev_t
-            if 0.002 <= dt <= 0.25:
-                alpha = min(0.55, dt / (dt + 0.035))
+        # Estimate smoothed velocities ONLY from real camera measurements.
+        # Skip brief (<30ms) exact duplicate frames from 60fps Roblox vs 85-100fps bot
+        # so bar_vel doesn't sawtooth, while guaranteeing >=30ms always updates cleanly
+        # (prevents any frozen-frame / wall deadlock!).
+        if self._prev_fresh_t is None:
+            if det.bar_center is not None:
+                self._prev_bar = bar_c
+            if det.fish_x is not None:
+                self._prev_fish = fish_x
+            self._prev_fresh_t = now
+        else:
+            dt_f = now - self._prev_fresh_t
+            is_brief_dup = (
+                det.bar_center is not None
+                and det.fish_x is not None
+                and bar_c == self._prev_bar
+                and fish_x == self._prev_fish
+                and dt_f < 0.030
+            )
+            if not is_brief_dup and 0.004 <= dt_f <= 0.25:
+                alpha_b = min(0.55, dt_f / (dt_f + 0.032))
                 if self._prev_bar is not None and det.bar_center is not None:
-                    inst_bar_v = (bar_c - self._prev_bar) / dt
-                    inst_bar_v = max(-4.0, min(4.0, inst_bar_v))
-                    self._bar_vel = (1.0 - alpha) * self._bar_vel + alpha * inst_bar_v
+                    inst_bv = max(-4.0, min(4.0, (bar_c - self._prev_bar) / dt_f))
+                    self._bar_vel = (1.0 - alpha_b) * self._bar_vel + alpha_b * inst_bv
+                alpha_f = min(0.45, dt_f / (dt_f + 0.045))
                 if self._prev_fish is not None and det.fish_x is not None:
-                    inst_fish_v = (fish_x - self._prev_fish) / dt
-                    inst_fish_v = max(-4.0, min(4.0, inst_fish_v))
-                    self._fish_vel = (1.0 - alpha) * self._fish_vel + alpha * inst_fish_v
-
-        self._prev_t = now
-        if det.bar_center is not None:
-            self._prev_bar = bar_c
-        if det.fish_x is not None:
-            self._prev_fish = fish_x
+                    inst_fv = max(-4.0, min(4.0, (fish_x - self._prev_fish) / dt_f))
+                    self._fish_vel = (1.0 - alpha_f) * self._fish_vel + alpha_f * inst_fv
+                if det.bar_center is not None:
+                    self._prev_bar = bar_c
+                if det.fish_x is not None:
+                    self._prev_fish = fish_x
+                self._prev_fresh_t = now
+            elif dt_f > 0.25:
+                self._bar_vel = 0.0
+                self._fish_vel = 0.0
+                if det.bar_center is not None:
+                    self._prev_bar = bar_c
+                if det.fish_x is not None:
+                    self._prev_fish = fish_x
+                self._prev_fresh_t = now
 
         error = fish_x - bar_c
 
@@ -299,21 +324,30 @@ class ReelController:
             self._holding = True
             return ControlOutput(True, error, self._bar_vel, self._fish_vel, 1.0, chasing_crit=chasing_crit)
 
-        # PD control signal: positive => accelerate right (hold), negative => left (release)
-        target_vel = 0.0 if chasing_crit else (self.config.fish_vel_weight * self._fish_vel)
-        signal = (
-            self.config.kp * error
-            + self.config.kd * (target_vel - self._bar_vel)
-        )
+        # Soft deadzone on fish_vel suppresses 1-2px detector flicker when fish is steady
+        fv = self._fish_vel
+        fv_clean = 0.0 if abs(fv) < 0.08 else math.copysign(abs(fv) - 0.08, fv)
+        target_vel = 0.0 if chasing_crit else (self.config.fish_vel_weight * fv_clean)
 
-        # Adaptive deadband: slightly calmer on wide bars (>=35% width) so movements stay neat
-        db = self.config.deadband
-        if bar_w >= 0.35:
-            db = max(db, min(0.032, bar_w * 0.045))
+        # Gentle relative quadratic stopping brake reduces overshoot on fast fish jumps
+        # while staying 100% anchored to real camera bar_c (zero hallucinated drift!)
+        rel_v = self._bar_vel - target_vel
+        brake_pos = 0.08 * rel_v * abs(rel_v)
+        signal = self.config.kp * (error - brake_pos) + self.config.kd * (target_vel - self._bar_vel)
+
+        # Tight clean deadband (eliminates wide-bar 0.032 wobble!) + Roblox-safe 26ms
+        # minimum pulse width so 60Hz Roblox never drops a click (bypassed on big error).
+        db = min(self.config.deadband, 0.004)
+        desired = self._holding
         if signal > db:
-            self._holding = True
+            desired = True
         elif signal < -db:
-            self._holding = False
+            desired = False
+
+        if desired != self._holding:
+            if abs(error) > 0.05 or (now - self._last_flip_t) >= 0.026:
+                self._holding = desired
+                self._last_flip_t = now
 
         return ControlOutput(
             hold_mouse=self._holding,
