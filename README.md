@@ -17,24 +17,24 @@ Built with pure **NumPy + MSS + Win32 API + Tkinter** — no OpenCV, no PyTorch,
 - **Flexible Automation Controls:**
   - Speed presets (`Turbo`, `Fast`, `Medium`, `Slow`, `Custom`)
   - Target catch counter (`0 = unlimited` or auto-stop after `N` catches)
-  - Optional **Anti-Perfect Catch** toggle (intentionally slips outside the bar briefly once per catch)
-  - Optional **Auto-Shake** (`Off` for 100% lure rods, `UI Navigation`, or `Auto-Click`)
+  - Optional **Anti-Perfect Catch** toggle (geometry-aware gentle slip outside the bar once per catch)
+  - Optional **Auto-Shake** (`Off` for 100% lure rods, `UI Navigation (\ + Enter)`, or `Auto-Click (Beta / Testing)`)
   - Built-in **Auto-Roblox** relative ROI + interactive **`F2` Calibration Overlay** (works across 720p/1080p/1440p/4K, windowed & fullscreen, DPI-aware)
   - Temporary ROI-only sample recorder (`F4`) + 1-click **Hapus Temp** for calibrating new rod profiles
 
 ## Requirements
 
 - **OS:** Windows 10 / 11
-- **Python:** 3.10 or newer ([python.org](https://www.python.org/downloads/) — check *"Add Python to PATH"*)
+- **Python:** 3.10 or newer *(automatically installed via `winget` by `setup.bat` if not found)*
 
 ## Quick Start
 
-1. Download or clone this repository:
+1. Download ZIP (`Code -> Download ZIP`) or clone this repository:
    ```bash
    git clone https://github.com/Hafizhvito/Auto-Fishing-Beta.git
    cd Auto-Fishing-Beta
    ```
-2. Double-click **`setup.bat`** once to create `.venv` and install `mss` + `numpy`.
+2. Double-click **`setup.bat`** once — automatically installs Python 3.12 (if missing), creates `.venv`, and installs `mss` + `numpy`.
 3. Open Roblox Fisch, equip your rod, and double-click **`run.bat`**.
 4. Select your **Profil Rod** and **Kecepatan**, then press **`F1`** to Start/Stop!
 

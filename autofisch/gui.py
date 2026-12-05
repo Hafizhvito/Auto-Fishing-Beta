@@ -48,8 +48,8 @@ SPEED_LABEL_TO_KEY = {label: key for key, (label, _) in SPEED_PRESETS.items()}
 
 SHAKE_LABELS = {
     "off": "Off (Lure 100%)",
-    "navigation": "UI Navigation (\\ + S + Enter)",
-    "click": "Auto-Click Tombol SHAKE",
+    "navigation": "UI Navigation (\\ + Enter)",
+    "click": "Auto-Click Tombol SHAKE (Beta / Testing)",
 }
 SHAKE_LABEL_TO_KEY = {v: k for k, v in SHAKE_LABELS.items()}
 

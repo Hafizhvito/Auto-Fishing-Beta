@@ -42,6 +42,7 @@ class ReelController:
         self._perfect_broken: bool = False
         self._break_start_t: Optional[float] = None
         self._break_dir_right: Optional[bool] = None
+        self._break_cooldown_until: float = 0.0
         self._outside_since_t: Optional[float] = None
 
         # Halibut Auto-CRIT (!) hold memory + 2-frame confirmation debounce:
@@ -65,6 +66,7 @@ class ReelController:
         self._perfect_broken = False
         self._break_start_t = None
         self._break_dir_right = None
+        self._break_cooldown_until = 0.0
         self._outside_since_t = None
         self._active_excl_x = None
         self._excl_last_seen_t = None
@@ -114,42 +116,94 @@ class ReelController:
         error = fish_x - bar_c
 
         # ------------------------------------------------------------------
-        # Optional Anti-Perfect Catch: intentionally slip outside bar briefly
-        # once per catch (~0.12s outside), then return to normal PD tracking.
+        # Optional Anti-Perfect Catch: geometry-aware, retry-capable gentle
+        # slip so EVERY catch cleanly breaks Perfect Catch by stepping just
+        # slightly outside the bar (~0.09s), then immediately resuming PD.
         # ------------------------------------------------------------------
         if self.config.avoid_perfect_catch and not self._perfect_broken:
             bar_l = det.bar_left if det.bar_left is not None else (bar_c - bar_w * 0.5)
             bar_r = det.bar_right if det.bar_right is not None else (bar_c + bar_w * 0.5)
-            is_outside = (fish_x < bar_l - 0.012) or (fish_x > bar_r + 0.012)
+            clear_margin = 0.018
+            outside_confirm_sec = 0.09
+            is_outside = (fish_x < bar_l - clear_margin) or (fish_x > bar_r + clear_margin)
 
             if is_outside:
                 if self._outside_since_t is None:
                     self._outside_since_t = now
-                elif (now - self._outside_since_t) >= 0.12:
+                elif (now - self._outside_since_t) >= outside_confirm_sec:
                     self._perfect_broken = True
+                    self._break_start_t = None
+                    self._break_dir_right = None
             else:
                 self._outside_since_t = None
 
-            # Trigger controlled slip after 0.25s of stable reeling
-            if not self._perfect_broken and (now - self._reel_start_t) >= 0.25:
-                if self._break_start_t is None:
-                    self._break_start_t = now
-                    # Push bar toward whichever side of the track has more room
-                    self._break_dir_right = fish_x < 0.52
+            if not self._perfect_broken and (now - self._reel_start_t) >= 0.08:
+                # Check which sides can physically place the bar outside fish_x on [0, 1]
+                can_clear_right = fish_x <= (1.0 - bar_w - clear_margin)
+                can_clear_left = fish_x >= (bar_w + clear_margin)
 
-                # Safety cap (0.75s max) so we never lose the fish
-                if (now - self._break_start_t) < 0.75:
-                    self._holding = bool(self._break_dir_right)
-                    return ControlOutput(
-                        hold_mouse=self._holding,
-                        error=error,
-                        bar_vel=self._bar_vel,
-                        fish_vel=self._fish_vel,
-                        signal=1.0 if self._holding else -1.0,
-                        breaking_perfect=True,
-                    )
-                else:
-                    self._perfect_broken = True
+                if now >= self._break_cooldown_until:
+                    if self._break_start_t is not None:
+                        # If fish moved and made the current direction infeasible, pivot immediately
+                        if self._break_dir_right and not can_clear_right:
+                            if can_clear_left:
+                                self._break_dir_right = False
+                                self._break_start_t = now
+                            else:
+                                self._break_start_t = None
+                                self._break_dir_right = None
+                        elif (not self._break_dir_right) and not can_clear_left:
+                            if can_clear_right:
+                                self._break_dir_right = True
+                                self._break_start_t = now
+                            else:
+                                self._break_start_t = None
+                                self._break_dir_right = None
+                    elif can_clear_right or can_clear_left:
+                        # Start slip toward whichever feasible side requires the shortest travel
+                        if can_clear_right and can_clear_left:
+                            dist_right = max(0.0, (fish_x + clear_margin + bar_w * 0.5) - bar_c)
+                            dist_left = max(0.0, bar_c - (fish_x - clear_margin - bar_w * 0.5))
+                            self._break_dir_right = dist_right <= dist_left
+                        else:
+                            self._break_dir_right = can_clear_right
+                        self._break_start_t = now
+
+                    if self._break_start_t is not None:
+                        if (now - self._break_start_t) < 0.85:
+                            push_right = bool(self._break_dir_right)
+                            # Aim PD gently just past the bar edge ("keluar sedikit aja")
+                            # so the bar pre-brakes instead of flying far across the track.
+                            # Keep target unclamped so near-wall slips don't stop 1px short!
+                            overshoot_pad = 0.018
+                            if push_right:
+                                slip_target = fish_x + bar_w * 0.5 + clear_margin + overshoot_pad
+                            else:
+                                slip_target = fish_x - bar_w * 0.5 - clear_margin - overshoot_pad
+                            slip_err = slip_target - bar_c
+                            slip_sig = (
+                                max(2.8, self.config.kp) * slip_err
+                                - max(0.36, self.config.kd) * self._bar_vel
+                            )
+                            if slip_sig > 0.005:
+                                self._holding = True
+                            elif slip_sig < -0.005:
+                                self._holding = False
+
+                            return ControlOutput(
+                                hold_mouse=self._holding,
+                                error=error,
+                                bar_vel=self._bar_vel,
+                                fish_vel=self._fish_vel,
+                                signal=slip_sig,
+                                breaking_perfect=True,
+                            )
+                        else:
+                            # Safety cap hit without confirming outside: recover progress briefly
+                            # via normal PD, then automatically retry (never falsely give up!)
+                            self._break_start_t = None
+                            self._break_dir_right = None
+                            self._break_cooldown_until = now + 0.30
 
         # ------------------------------------------------------------------
         # Optional Halibut Harpoon Auto-CRIT (!):

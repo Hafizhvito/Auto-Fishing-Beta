@@ -24,7 +24,6 @@ from .win32_utils import (
     NAV_KEY_MAP,
     VK_OEM_5,
     VK_RETURN,
-    VK_S,
     ensure_roblox_cast_ready,
     find_roblox_client_rect,
     get_primary_screen_size,
@@ -74,6 +73,8 @@ class FishingBot:
         self._mode: str = "stopped"  # "stopped" | "auto" | "preview"
         self._mouse_is_down: bool = False
         self._nav_active: bool = False
+        self._nav_last_toggle_t: float = 0.0
+        self._nav_recovery_count: int = 0
 
     # ------------------------------------------------------------------
     # Public control API
@@ -168,8 +169,61 @@ class FishingBot:
     def _exit_ui_navigation(self) -> None:
         if self._nav_active:
             nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
-            key_tap(nav_vk)
+            key_tap(nav_vk, hold_sec=0.030)
             self._nav_active = False
+        self._nav_last_toggle_t = 0.0
+        self._nav_recovery_count = 0
+
+    def _nav_shake_step(
+        self,
+        now: float,
+        state_entered: float,
+        last_shake_time: float,
+    ) -> float:
+        """One tick of UI-Navigation auto-shake. Returns updated last_shake_time.
+
+        STRICTLY ZERO movement keys (no W/A/S/D, no Up/Down) so the character can
+        NEVER move even 1 pixel. Only uses the UI Navigation toggle ('\\') + 'Enter'.
+
+        Sequence:
+        1. Wait 0.45s after cast so the bobber lands and ShakeUI spawns.
+        2. Tap '\\' once to enter Roblox UI Navigation (auto-focuses SHAKE).
+        3. After a 0.06s settle pause, tap ONLY 'Enter' at `shake_interval_sec`.
+        4. Self-healing recovery (still zero movement keys!): if still stuck in
+           WAITING after 1.8s (e.g. inverted toggle or slow cast), tap '\\' once
+           to resync, and at most once more 0.7s later if ShakeUI spawned late.
+        """
+        nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
+
+        if not self._nav_active:
+            if (now - state_entered) >= 0.45:
+                key_tap(nav_vk, hold_sec=0.030)
+                self._nav_active = True
+                self._nav_last_toggle_t = now
+                self._nav_recovery_count = 0
+                return now
+            return last_shake_time
+
+        # Brief settle pause right after toggling UI Navigation ON
+        if (now - self._nav_last_toggle_t) < 0.06:
+            return last_shake_time
+
+        # Desync / late-spawn recovery using ONLY the nav toggle key (never 'S')
+        if self._nav_recovery_count == 0 and (now - self._nav_last_toggle_t) >= 1.80:
+            key_tap(nav_vk, hold_sec=0.030)
+            self._nav_last_toggle_t = now
+            self._nav_recovery_count = 1
+            return now
+        if self._nav_recovery_count == 1 and (now - self._nav_last_toggle_t) >= 0.70:
+            key_tap(nav_vk, hold_sec=0.030)
+            self._nav_last_toggle_t = now
+            self._nav_recovery_count = 2
+            return now
+
+        if (now - last_shake_time) < self.config.shake_interval_sec:
+            return last_shake_time
+        key_tap(VK_RETURN, hold_sec=0.018)
+        return now
 
     def _safe_release_inputs(self, force_mouse_up: bool = False) -> None:
         try:
@@ -409,15 +463,9 @@ class FishingBot:
                         # Optional Auto-Shake (off by default for 100% lure rods)
                         shake_mode = self.config.auto_shake_mode
                         if shake_mode == "navigation":
-                            if not self._nav_active and (now - state_entered) > 0.25:
-                                nav_vk = NAV_KEY_MAP.get(self.config.shake_nav_key, VK_OEM_5)
-                                key_tap(nav_vk)
-                                self._nav_active = True
-                                last_shake_time = now
-                            elif self._nav_active and (now - last_shake_time) >= self.config.shake_interval_sec:
-                                key_tap(VK_S, hold_sec=0.015)
-                                key_tap(VK_RETURN, hold_sec=0.015)
-                                last_shake_time = now
+                            last_shake_time = self._nav_shake_step(
+                                now, state_entered, last_shake_time
+                            )
                         elif shake_mode == "click":
                             if (now - last_shake_time) >= max(0.18, self.config.shake_interval_sec):
                                 if roblox_rect is not None:
