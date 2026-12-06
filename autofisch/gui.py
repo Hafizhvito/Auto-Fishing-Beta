@@ -74,6 +74,466 @@ DETECTOR_NOTES = {
 }
 
 
+class TutorialDialog:
+    """Polished 4-slide dark-theme onboarding guide with interactive spotlight."""
+
+    SLIDES = [
+        {
+            "accent": ACCENT_BLUE,
+            "badge": "LANGKAH 1",
+            "title": "Persiapan Roblox Fisch",
+            "bullets": [
+                ("Buka Roblox Fisch", "Gunakan mode Windowed / Borderless dan jangan di-minimize."),
+                ("Siapkan Karakter", "Pegang rod yang ingin dipakai lalu arahkan menghadap air."),
+                ("Rod Lure < 100%", "Aktifkan 'UI Navigation Toggle' di Esc → Settings Roblox jika pakai Auto-Shake."),
+            ],
+            "tip": "Taruh panel Auto-FISCH di pojok layar agar tidak menutupi track bar.",
+            "spot": "Sorotan aktif: status koneksi Roblox di panel atas",
+        },
+        {
+            "accent": ACCENT_AMBER,
+            "badge": "LANGKAH 2",
+            "title": "Pilih Profil Rod & Kecepatan",
+            "bullets": [
+                ("Profil Rod", "Pilih sesuai rod kamu (Normal Bar Putih, Halibut, Masterline, Olympian, Astraeus, Blade Of Glorp, atau Universal)."),
+                ("Kecepatan & Shake", "Pakai Fast / Turbo + Shake Off untuk Lure 100%, atau UI Navigation (\\ + Enter) untuk Lure < 100%."),
+                ("Fitur Tambahan", "Centang Anti-Perfect atau Halibut Auto-CRIT (!) sesuai kebutuhan."),
+            ],
+            "tip": "Semua perubahan setting otomatis tersimpan ke config.json.",
+            "spot": "Sorotan aktif: kartu Settings di panel utama",
+        },
+        {
+            "accent": ACCENT_GREEN,
+            "badge": "LANGKAH 3",
+            "title": "Tes Deteksi (F3) & Kalibrasi (F2)",
+            "bullets": [
+                ("Area Bar Otomatis", "Auto-Roblox langsung mengenali posisi track bar tanpa perlu atur manual."),
+                ("Tes Deteksi (F3)", "Tekan F3 lalu mancing manual 1x — pastikan mini-bar di atas GUI ikut bergerak akurat."),
+                ("Kalibrasi Manual (F2)", "Jika meleset (beda resolusi/scaling), tekan F2 lalu drag kotak menutupi track bar."),
+            ],
+            "tip": "Klik 'Reset Area' kapan saja untuk kembali ke deteksi otomatis.",
+            "spot": "Sorotan aktif: Mini-Bar, Test Deteksi (F3) & Kalibrasi (F2)",
+        },
+        {
+            "accent": ACCENT_GREEN,
+            "badge": "LANGKAH 4",
+            "title": "Mulai Auto-Fishing (F1) & Stop (ESC)",
+            "bullets": [
+                ("Start / Stop (F1)", "Tekan F1 untuk mulai otomatis. Jangan letakkan kursor menimpa jendela Auto-FISCH."),
+                ("Emergency Stop (ESC)", "Tekan ESC kapan saja untuk langsung berhenti & melepas klik mouse."),
+                ("Rekam Rod Baru (F4)", "Opsional untuk kalibrasi rod baru; klik 'Hapus Temp' agar storage tetap ringan."),
+            ],
+            "tip": "Buka panduan ini lagi kapan saja lewat tombol '?' di pojok kanan atas.",
+            "spot": "Sorotan aktif: Start (F1), Rekam (F4) & tombol '?'",
+        },
+    ]
+
+    def __init__(self, parent: tk.Tk, on_done, on_slide_change=None) -> None:
+        self._parent = parent
+        self._on_done = on_done
+        self._on_slide_change = on_slide_change
+        self._idx = 0
+        self._closed = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Panduan Cepat — Auto-FISCH")
+        self.win.configure(bg=BG_MAIN)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", self._finish)
+
+        self._build_ui()
+        self._render_slide()
+
+        # Dock cleanly side-by-side level with Auto-FISCH's top edge
+        self.win.update_idletasks()
+        parent.update_idletasks()
+        pw = parent.winfo_width() or parent.winfo_reqwidth() or 360
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        ww = self.win.winfo_reqwidth()
+        wh = self.win.winfo_reqheight()
+        sw = self.win.winfo_screenwidth()
+        sh = self.win.winfo_screenheight()
+
+        gap = 14
+        if px + pw + gap + ww <= sw - 16:
+            x = px + pw + gap
+        elif px - gap - ww >= 16:
+            x = px - gap - ww
+        else:
+            x = max(16, min(sw - ww - 16, px + (pw - ww) // 2))
+        y = max(20, min(sh - wh - 40, py))
+        self.win.geometry(f"+{x}+{y}")
+
+        self.win.bind("<Escape>", lambda _e: self._finish())
+        self.win.bind("<Right>", lambda _e: self._next())
+        self.win.bind("<Return>", lambda _e: self._next())
+        self.win.bind("<Left>", lambda _e: self._prev())
+        self.win.grab_set()
+        self.win.focus_force()
+
+    def _build_ui(self) -> None:
+        # Top Header
+        hdr = tk.Frame(self.win, bg=BG_MAIN)
+        hdr.pack(fill=tk.X, padx=18, pady=(14, 10))
+
+        title_col = tk.Frame(hdr, bg=BG_MAIN)
+        title_col.pack(side=tk.LEFT)
+        tk.Label(
+            title_col,
+            text="Panduan Cepat Auto-FISCH",
+            bg=BG_MAIN,
+            fg=FG_TEXT,
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            title_col,
+            text="Ikuti 4 langkah singkat untuk mulai memancing otomatis",
+            bg=BG_MAIN,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(anchor="w")
+
+        self.step_var = tk.StringVar(value="1 / 4")
+        self.step_lbl = tk.Label(
+            hdr,
+            textvariable=self.step_var,
+            bg=BG_INPUT,
+            fg=ACCENT_BLUE,
+            font=("Consolas", 9, "bold"),
+            padx=9,
+            pady=3,
+        )
+        self.step_lbl.pack(side=tk.RIGHT, anchor="n", pady=2)
+
+        # Hairline divider
+        tk.Frame(self.win, bg="#263042", height=1).pack(fill=tk.X, padx=18)
+
+        # Main Card
+        card = tk.Frame(
+            self.win,
+            bg=BG_CARD,
+            padx=16,
+            pady=14,
+            highlightthickness=1,
+            highlightbackground="#283244",
+        )
+        card.pack(fill=tk.X, padx=18, pady=(12, 8))
+
+        # Vector Mini-Illustration Canvas
+        self.canvas = tk.Canvas(
+            card,
+            width=372,
+            height=94,
+            bg="#0b0f17",
+            highlightthickness=1,
+            highlightbackground="#2b3548",
+        )
+        self.canvas.pack(fill=tk.X, pady=(0, 12))
+
+        # Slide badge + title row
+        t_row = tk.Frame(card, bg=BG_CARD)
+        t_row.pack(fill=tk.X, pady=(0, 10))
+
+        self.badge_var = tk.StringVar()
+        self.badge_pill = tk.Label(
+            t_row,
+            textvariable=self.badge_var,
+            bg=ACCENT_BLUE,
+            fg="#05130a",
+            font=("Segoe UI", 7, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self.badge_pill.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.title_var = tk.StringVar()
+        tk.Label(
+            t_row,
+            textvariable=self.title_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X)
+
+        # Fixed-height structured bullet list (zero layout jump between slides!)
+        self.bullets_box = tk.Frame(card, bg=BG_CARD, width=372, height=196)
+        self.bullets_box.pack(fill=tk.X)
+        self.bullets_box.pack_propagate(False)
+
+        # Modern Callout Tip Box (colored 3px left accent strip)
+        tip_outer = tk.Frame(
+            card, bg=BG_INPUT, highlightthickness=1, highlightbackground="#2e3a4e"
+        )
+        tip_outer.pack(fill=tk.X, pady=(8, 0))
+
+        self.tip_accent = tk.Frame(tip_outer, bg=ACCENT_BLUE, width=4)
+        self.tip_accent.pack(side=tk.LEFT, fill=tk.Y)
+
+        tip_inner = tk.Frame(tip_outer, bg=BG_INPUT, padx=10, pady=7, height=44)
+        tip_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tip_inner.pack_propagate(False)
+
+        self.tip_var = tk.StringVar()
+        tk.Label(
+            tip_inner,
+            textvariable=self.tip_var,
+            bg=BG_INPUT,
+            fg="#cbd5e1",
+            font=("Segoe UI", 8),
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=336,
+        ).pack(fill=tk.BOTH, expand=True)
+
+        # Spotlight indicator + segmented progress bar
+        meta_row = tk.Frame(self.win, bg=BG_MAIN)
+        meta_row.pack(fill=tk.X, padx=18, pady=(2, 8))
+
+        self.spot_var = tk.StringVar()
+        self.spot_lbl = tk.Label(
+            meta_row,
+            textvariable=self.spot_var,
+            bg=BG_MAIN,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "italic"),
+            anchor="w",
+        )
+        self.spot_lbl.pack(side=tk.LEFT)
+
+        self.dots_frame = tk.Frame(meta_row, bg=BG_MAIN)
+        self.dots_frame.pack(side=tk.RIGHT)
+        self._dot_bars: list[tk.Frame] = []
+        for _ in self.SLIDES:
+            bar = tk.Frame(self.dots_frame, bg="#334155", width=16, height=4)
+            bar.pack(side=tk.LEFT, padx=2)
+            self._dot_bars.append(bar)
+
+        # Hairline divider above footer
+        tk.Frame(self.win, bg="#263042", height=1).pack(fill=tk.X, padx=18)
+
+        # Footer buttons
+        foot = tk.Frame(self.win, bg=BG_MAIN)
+        foot.pack(fill=tk.X, padx=18, pady=(10, 14))
+
+        tk.Button(
+            foot,
+            text="Lewati (Skip)",
+            command=self._finish,
+            bg=BG_MAIN,
+            fg=FG_MUTED,
+            activebackground=BG_INPUT,
+            activeforeground=FG_TEXT,
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        self.next_btn = tk.Button(
+            foot,
+            text="Lanjut →",
+            command=self._next,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground="#2563eb",
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT,
+            padx=16,
+            pady=5,
+            cursor="hand2",
+        )
+        self.next_btn.pack(side=tk.RIGHT)
+
+        self.prev_btn = tk.Button(
+            foot,
+            text="← Kembali",
+            command=self._prev,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            activebackground="#334155",
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        )
+        self.prev_btn.pack(side=tk.RIGHT, padx=(0, 8))
+
+    def _draw_illustration(self, idx: int) -> None:
+        c = self.canvas
+        c.delete("all")
+        if idx == 0:
+            # Slide 1: Clean Roblox viewport + water + docked Auto-FISCH panel
+            c.create_rectangle(16, 12, 238, 82, fill="#0f172a", outline="#3b82f6", width=2)
+            c.create_rectangle(16, 12, 238, 28, fill="#1e293b", outline="")
+            c.create_oval(24, 17, 30, 23, fill="#ef4444", outline="")
+            c.create_oval(34, 17, 40, 23, fill="#f59e0b", outline="")
+            c.create_oval(44, 17, 50, 23, fill="#22c55e", outline="")
+            c.create_text(60, 20, text="Roblox — Fisch", fill=FG_TEXT, font=("Segoe UI", 7, "bold"), anchor="w")
+            c.create_rectangle(24, 56, 230, 76, fill="#0c2d48", outline="")
+            c.create_line(98, 36, 152, 62, fill="#e2e8f0", width=2)
+            c.create_oval(148, 59, 156, 67, fill="#ef4444", outline="#ffffff", width=1)
+            c.create_line(136, 70, 168, 70, fill="#38bdf8", width=1)
+            # Side Auto-FISCH card
+            c.create_rectangle(254, 14, 356, 80, fill=BG_CARD, outline=ACCENT_GREEN, width=2)
+            c.create_text(305, 34, text="Auto-FISCH", fill=FG_TEXT, font=("Segoe UI", 8, "bold"))
+            c.create_rectangle(272, 48, 338, 68, fill="#14532d", outline=ACCENT_GREEN, width=1)
+            c.create_text(305, 58, text="✓ Roblox OK", fill="#86efac", font=("Segoe UI", 7, "bold"))
+        elif idx == 1:
+            # Slide 2: Clean 2x2 setting chips
+            pills = [
+                (16, 14, 182, 44, "Profil Rod", "Normal / Halibut / Glorp", ACCENT_BLUE),
+                (192, 14, 356, 44, "Kecepatan", "Fast / Turbo / Medium", ACCENT_GREEN),
+                (16, 52, 198, 82, "Auto-Shake", "Off / UI Nav (\\ + Enter)", ACCENT_AMBER),
+                (208, 52, 356, 82, "Opsi Ekstra", "Anti-Perfect / CRIT (!)", "#a855f7"),
+            ]
+            for x1, y1, x2, y2, head, sub, col in pills:
+                c.create_rectangle(x1, y1, x2, y2, fill=BG_INPUT, outline=col, width=1)
+                c.create_rectangle(x1, y1, x1 + 4, y2, fill=col, outline="")
+                c.create_text(x1 + 12, y1 + 10, text=head, fill=col, font=("Segoe UI", 7, "bold"), anchor="w")
+                c.create_text(x1 + 12, y1 + 22, text=sub, fill=FG_TEXT, font=("Segoe UI", 7), anchor="w")
+        elif idx == 2:
+            # Slide 3: Track bar ROI + dashed F2 drag-box + red fish indicator
+            c.create_text(24, 15, text="F2: Drag Area Track Bar", fill=ACCENT_GREEN, font=("Segoe UI", 8, "bold"), anchor="w")
+            c.create_text(348, 15, text="F3: Preview Live", fill=ACCENT_BLUE, font=("Segoe UI", 8, "bold"), anchor="e")
+            c.create_rectangle(24, 28, 348, 68, fill="#090c12", outline=ACCENT_GREEN, width=2, dash=(6, 3))
+            c.create_rectangle(34, 38, 338, 58, fill="#111622", outline="#334155", width=1)
+            c.create_rectangle(124, 40, 238, 56, fill="#e2e8f0", outline="#ffffff", width=1)
+            c.create_line(194, 32, 194, 64, fill=ACCENT_RED, width=3)
+            c.create_text(186, 81, text="Pastikan bar putih & garis merah ikan bergerak sinkron", fill=FG_MUTED, font=("Segoe UI", 7))
+        else:
+            # Slide 4: Crisp balanced 4 hotkey keycaps
+            keys = [
+                (18, "F1", "Start / Stop", ACCENT_GREEN),
+                (106, "F2", "Kalibrasi", ACCENT_BLUE),
+                (194, "F3", "Test Deteksi", ACCENT_BLUE),
+                (282, "ESC", "Stop Darurat", ACCENT_RED),
+            ]
+            for x, key, lbl, col in keys:
+                c.create_rectangle(x + 2, 18, x + 74, 56, fill="#06080d", outline="")
+                c.create_rectangle(x, 15, x + 72, 53, fill=BG_INPUT, outline=col, width=2)
+                c.create_text(x + 36, 34, text=key, fill=col, font=("Consolas", 11, "bold"))
+                c.create_text(x + 36, 72, text=lbl, fill=FG_TEXT, font=("Segoe UI", 8))
+
+    def _render_slide(self) -> None:
+        slide = self.SLIDES[self._idx]
+        total = len(self.SLIDES)
+        accent = slide["accent"]
+
+        self.step_var.set(f"{self._idx + 1} / {total}")
+        self.step_lbl.configure(fg=accent)
+        self.badge_var.set(slide["badge"])
+        self.badge_pill.configure(bg=accent)
+        self.title_var.set(slide["title"])
+        self.tip_var.set(f"Tips: {slide['tip']}")
+        self.tip_accent.configure(bg=accent)
+        self.spot_var.set(slide["spot"])
+        self._draw_illustration(self._idx)
+
+        # Rebuild structured 2-column hanging-indent bullet rows
+        for child in self.bullets_box.winfo_children():
+            child.destroy()
+
+        for num, (lead, desc) in enumerate(slide["bullets"], start=1):
+            row = tk.Frame(self.bullets_box, bg=BG_CARD)
+            row.pack(fill=tk.X, pady=(0, 8))
+
+            tk.Label(
+                row,
+                text=str(num),
+                bg=BG_INPUT,
+                fg=accent,
+                font=("Consolas", 8, "bold"),
+                width=2,
+                pady=1,
+            ).pack(side=tk.LEFT, anchor="n", padx=(0, 10), pady=2)
+
+            txt_col = tk.Frame(row, bg=BG_CARD)
+            txt_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            tk.Label(
+                txt_col,
+                text=lead,
+                bg=BG_CARD,
+                fg=FG_TEXT,
+                font=("Segoe UI", 9, "bold"),
+                anchor="w",
+            ).pack(fill=tk.X)
+
+            tk.Label(
+                txt_col,
+                text=desc,
+                bg=BG_CARD,
+                fg="#b6c2d6",
+                font=("Segoe UI", 8),
+                justify=tk.LEFT,
+                anchor="w",
+                wraplength=332,
+            ).pack(fill=tk.X, pady=(1, 0))
+
+        for i, bar in enumerate(self._dot_bars):
+            if i == self._idx:
+                bar.configure(bg=accent, width=26)
+            else:
+                bar.configure(bg="#334155", width=12)
+
+        if self._idx == 0:
+            self.prev_btn.configure(state=tk.DISABLED, fg="#475569")
+        else:
+            self.prev_btn.configure(state=tk.NORMAL, fg=FG_TEXT)
+
+        if self._idx == total - 1:
+            self.next_btn.configure(
+                text="Mulai Pakai! ✓",
+                bg=ACCENT_GREEN,
+                fg="#05130a",
+                activebackground="#16a34a",
+            )
+        else:
+            self.next_btn.configure(
+                text="Lanjut →",
+                bg=ACCENT_BLUE,
+                fg="#ffffff",
+                activebackground="#2563eb",
+            )
+
+        if self._on_slide_change is not None:
+            self._on_slide_change(self._idx)
+
+    def _prev(self) -> None:
+        if self._idx > 0:
+            self._idx -= 1
+            self._render_slide()
+
+    def _next(self) -> None:
+        if self._idx < len(self.SLIDES) - 1:
+            self._idx += 1
+            self._render_slide()
+        else:
+            self._finish()
+
+    def _finish(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        self._on_done()
+
+
 class RoiCalibrationOverlay:
     """Fullscreen translucent drag-box overlay for calibrating the track bar ROI."""
 
@@ -151,6 +611,10 @@ class AutoFischApp:
         self.recorder = SampleRecorder(self.bot.resolve_roi)
         self.hotkeys = HotkeyPoller((VK_F1, VK_F2, VK_F3, VK_F4, VK_ESCAPE))
         self._calibrating = False
+        self._tutorial_dialog: Optional[TutorialDialog] = None
+        self._hl_targets: list[tuple[tk.Frame, str, str, str]] = []
+        self._hl_pulse_on: bool = False
+        self._hl_after_id: Optional[str] = None
 
         self.root = tk.Tk()
         self.root.title("Auto-FISCH")
@@ -162,6 +626,9 @@ class AutoFischApp:
         self._setup_styles()
         self._build_ui()
         self._schedule_tick()
+
+        if not self.config.tutorial_seen:
+            self.root.after(220, self.open_tutorial)
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -186,6 +653,23 @@ class AutoFischApp:
             hdr, text="Auto-FISCH", bg=BG_MAIN, fg=FG_TEXT, font=("Segoe UI", 13, "bold")
         ).pack(side=tk.LEFT)
 
+        self.help_wrap = tk.Frame(hdr, bg=BG_MAIN, padx=2, pady=2)
+        self.help_wrap.pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Button(
+            self.help_wrap,
+            text="?",
+            command=self.open_tutorial,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT,
+            padx=7,
+            pady=1,
+            cursor="hand2",
+        ).pack()
+
         self.badge_var = tk.StringVar(value="STOPPED")
         self.badge_lbl = tk.Label(
             hdr,
@@ -199,8 +683,11 @@ class AutoFischApp:
         self.badge_lbl.pack(side=tk.RIGHT)
 
         # --- Live Mini-Bar Visualizer Card ---
-        vis_card = tk.Frame(self.root, bg=BG_CARD, padx=10, pady=8)
+        vis_card = tk.Frame(
+            self.root, bg=BG_CARD, padx=10, pady=8, highlightthickness=2, highlightbackground=BG_MAIN
+        )
         vis_card.pack(fill=tk.X, **pad)
+        self.vis_card = vis_card
 
         top_info = tk.Frame(vis_card, bg=BG_CARD)
         top_info.pack(fill=tk.X, pady=(0, 6))
@@ -230,8 +717,10 @@ class AutoFischApp:
         btn_row = tk.Frame(self.root, bg=BG_MAIN)
         btn_row.pack(fill=tk.X, padx=12, pady=4)
 
+        self.start_wrap = tk.Frame(btn_row, bg=BG_MAIN, padx=2, pady=2)
+        self.start_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
         self.start_btn = tk.Button(
-            btn_row,
+            self.start_wrap,
             text="Start (F1)",
             command=self.toggle_auto,
             bg=ACCENT_GREEN,
@@ -243,10 +732,12 @@ class AutoFischApp:
             pady=6,
             cursor="hand2",
         )
-        self.start_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.start_btn.pack(fill=tk.X, expand=True)
 
+        self.preview_wrap = tk.Frame(btn_row, bg=BG_MAIN, padx=2, pady=2)
+        self.preview_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
         self.preview_btn = tk.Button(
-            btn_row,
+            self.preview_wrap,
             text="Test Deteksi (F3)",
             command=self.toggle_preview,
             bg=ACCENT_BLUE,
@@ -258,10 +749,12 @@ class AutoFischApp:
             pady=6,
             cursor="hand2",
         )
-        self.preview_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        self.preview_btn.pack(fill=tk.X, expand=True)
 
+        self.cal_wrap = tk.Frame(btn_row, bg=BG_MAIN, padx=2, pady=2)
+        self.cal_wrap.pack(side=tk.LEFT, padx=(2, 0))
         tk.Button(
-            btn_row,
+            self.cal_wrap,
             text="Kalibrasi (F2)",
             command=self.open_calibration,
             bg=BG_INPUT,
@@ -272,11 +765,14 @@ class AutoFischApp:
             padx=10,
             pady=6,
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(4, 0))
+        ).pack()
 
         # --- Settings Card ---
-        cfg_card = tk.Frame(self.root, bg=BG_CARD, padx=10, pady=8)
+        cfg_card = tk.Frame(
+            self.root, bg=BG_CARD, padx=10, pady=8, highlightthickness=2, highlightbackground=BG_MAIN
+        )
         cfg_card.pack(fill=tk.X, **pad)
+        self.cfg_card = cfg_card
 
         # Row 0: Speed Preset selector (auto-fills Cast Hold, Jeda Recast, Timeout & internal grace)
         tk.Label(cfg_card, text="Kecepatan:", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 9)).grid(
@@ -480,8 +976,11 @@ class AutoFischApp:
         ).pack(side=tk.RIGHT)
 
         # --- Calibration Sample Recorder Card (Temporary ROI-only capture) ---
-        rec_card = tk.Frame(self.root, bg=BG_CARD, padx=10, pady=7)
+        rec_card = tk.Frame(
+            self.root, bg=BG_CARD, padx=10, pady=7, highlightthickness=2, highlightbackground=BG_MAIN
+        )
         rec_card.pack(fill=tk.X, padx=12, pady=(2, 6))
+        self.rec_card = rec_card
 
         rec_top = tk.Frame(rec_card, bg=BG_CARD)
         rec_top.pack(fill=tk.X)
@@ -740,6 +1239,88 @@ class AutoFischApp:
         clear_temp_captures()
         self.rec_info_var.set("Temp storage: 0.0 MB (bersih)")
         self.msg_var.set("Semua rekaman temp_captures/ sudah dihapus bersih.")
+
+    def _clear_tutorial_highlight(self) -> None:
+        if self._hl_after_id is not None:
+            try:
+                self.root.after_cancel(self._hl_after_id)
+            except Exception:
+                pass
+            self._hl_after_id = None
+        for widget, kind, _, _ in self._hl_targets:
+            try:
+                if kind == "border":
+                    widget.configure(highlightbackground=BG_MAIN)
+                else:
+                    widget.configure(bg=BG_MAIN)
+            except Exception:
+                pass
+        self._hl_targets = []
+
+    def _apply_tutorial_highlight(self, slide_idx: int) -> None:
+        self._clear_tutorial_highlight()
+        # (widget, kind: "border"|"wrap", color_primary, color_pulse)
+        if slide_idx == 0:
+            # Slide 1: Roblox connection status inside Visualizer Card
+            self._hl_targets = [
+                (self.vis_card, "border", ACCENT_BLUE, "#93c5fd"),
+            ]
+        elif slide_idx == 1:
+            # Slide 2: Settings Card (Profil Rod, Kecepatan, Auto-Shake, Anti-Perfect)
+            self._hl_targets = [
+                (self.cfg_card, "border", ACCENT_AMBER, "#fde68a"),
+            ]
+        elif slide_idx == 2:
+            # Slide 3: Live Mini-Bar + Test Deteksi (F3) + Kalibrasi (F2)
+            self._hl_targets = [
+                (self.vis_card, "border", ACCENT_BLUE, "#93c5fd"),
+                (self.preview_wrap, "wrap", ACCENT_BLUE, "#93c5fd"),
+                (self.cal_wrap, "wrap", ACCENT_GREEN, "#86efac"),
+            ]
+        else:
+            # Slide 4: Start (F1) + Rekam Sampel (F4) + '?' Panduan button
+            self._hl_targets = [
+                (self.start_wrap, "wrap", ACCENT_GREEN, "#86efac"),
+                (self.rec_card, "border", ACCENT_AMBER, "#fde68a"),
+                (self.help_wrap, "wrap", ACCENT_BLUE, "#93c5fd"),
+            ]
+        self._hl_pulse_on = False
+        self._pulse_tutorial_highlight()
+
+    def _pulse_tutorial_highlight(self) -> None:
+        if not self._hl_targets:
+            return
+        self._hl_pulse_on = not self._hl_pulse_on
+        for widget, kind, c1, c2 in self._hl_targets:
+            col = c2 if self._hl_pulse_on else c1
+            try:
+                if kind == "border":
+                    widget.configure(highlightbackground=col)
+                else:
+                    widget.configure(bg=col)
+            except Exception:
+                pass
+        self._hl_after_id = self.root.after(420, self._pulse_tutorial_highlight)
+
+    def open_tutorial(self) -> None:
+        if self._tutorial_dialog is not None:
+            try:
+                self._tutorial_dialog.win.lift()
+                self._tutorial_dialog.win.focus_force()
+                return
+            except Exception:
+                self._tutorial_dialog = None
+
+        def _on_done() -> None:
+            self._clear_tutorial_highlight()
+            self._tutorial_dialog = None
+            if not self.config.tutorial_seen:
+                self.config.tutorial_seen = True
+                self.config.save()
+
+        self._tutorial_dialog = TutorialDialog(
+            self.root, _on_done, on_slide_change=self._apply_tutorial_highlight
+        )
 
     def open_calibration(self) -> None:
         if self._calibrating:

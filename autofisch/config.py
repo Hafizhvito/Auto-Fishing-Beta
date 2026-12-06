@@ -60,8 +60,11 @@ class AppConfig:
     # Halibut Harpoon Auto-CRIT: shift bar under the golden (!) badge above the track
     halibut_auto_crit: bool = False
 
-    # Detector mode: "normal_white" or "universal_skin"
+    # Detector mode: "normal_white", rod profiles, or "universal_skin"
     detector_mode: str = "normal_white"
+
+    # First-run onboarding tutorial popup (shown once until skipped/completed)
+    tutorial_seen: bool = False
 
     # ROI
     roi: RoiConfig = None  # type: ignore[assignment]
