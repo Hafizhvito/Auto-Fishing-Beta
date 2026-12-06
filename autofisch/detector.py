@@ -55,6 +55,7 @@ class NormalWhiteBarDetector(BarDetector):
         self._known_bar_width: Optional[float] = None
         self._last_fish_x: Optional[float] = None
         self._last_bar_center: Optional[float] = None
+        self._last_bar_band: Optional[Tuple[int, int]] = None
         self._fish_miss_frames: int = 0
         self._pending_fish_jump: Optional[float] = None
         self._wide_spike_streak: int = 0
@@ -64,6 +65,7 @@ class NormalWhiteBarDetector(BarDetector):
         self._known_bar_width = None
         self._last_fish_x = None
         self._last_bar_center = None
+        self._last_bar_band = None
         self._fish_miss_frames = 0
         self._pending_fish_jump = None
         self._wide_spike_streak = 0
@@ -147,8 +149,8 @@ class NormalWhiteBarDetector(BarDetector):
         left_ok = (cs_tb[idx_tb] - cs_tb[idx_tb - flank_d]) >= 2
         right_ok = (cs_tb[idx_tb + flank_d + 1] - cs_tb[idx_tb + 1]) >= 2
         valid_fish_zone = left_ok | right_ok
-        # Ignore outer 1.5% edge where stone floor can touch ROI border
-        edge_m = max(3, int(w * 0.015))
+        # Ignore outer ~1% edge where stone floor can touch ROI border
+        edge_m = max(2, int(w * 0.008))
         valid_fish_zone[:edge_m] = False
         valid_fish_zone[-edge_m:] = False
         fish_col_counts = np.where(valid_fish_zone, fish_col_counts, 0.0)
@@ -212,129 +214,189 @@ class NormalWhiteBarDetector(BarDetector):
             self._pending_fish_jump = None
 
         # ------------------------------------------------------------------
-        # 2. Detect white player bar (adaptive width for any rod)
+        # 2. Detect player bar:
+        #    Stage A: Bright white bar (when fish is INSIDE the bar)
+        #    Stage B: Dimmed warm-gray bar (~RGB 76,69,54 on jet-black track)
+        #             when fish EXITS the bar (fast jump / Anti-Perfect)!
+        #    Requires true bar vertical height (>=34% of ROI, solid >=65% fill)
+        #    so thin white idle text like "Current Bait: Mist Worms" has 0% FP!
         # ------------------------------------------------------------------
         c_max = np.maximum(np.maximum(r, g), b)
         c_min = np.minimum(np.minimum(r, g), b)
-        white_mask = (r >= 200) & (g >= 200) & (b >= 200) & ((c_max - c_min) <= 35)
+        white_mask = (r >= 198) & (g >= 198) & (b >= 198) & ((c_max - c_min) <= 38)
 
-        # Locate the vertical band of the white bar (ignore thin progress bar or text)
+        # Locate the vertical band of the solid white bar (reject thin bottom bait text!)
         row_white_counts = white_mask.sum(axis=1)
-        min_row_white = max(6, int(w * 0.015))
+        min_row_white = max(8, int(w * 0.016))
         row_runs = self._find_contiguous_runs(row_white_counts >= min_row_white)
 
+        min_band_h = max(14, int(h * 0.34))
         bar_band: Optional[Tuple[int, int]] = None
         if row_runs:
-            # Prefer a vertical band of reasonable thickness (>= 6px or 12% of ROI)
-            # closest to the vertical span of the fish line (if present) or ROI center.
-            min_band_h = max(5, int(h * 0.14))
             candidates = [run for run in row_runs if (run[1] - run[0] + 1) >= min_band_h]
-            if not candidates:
-                candidates = row_runs
+            if candidates:
+                if fish_detected:
+                    fish_rows = np.where(fish_mask[:, peak_x])[0]
+                    target_y = float(fish_rows.mean()) if len(fish_rows) > 0 else h * 0.55
+                else:
+                    target_y = h * 0.55
 
-            if fish_detected:
-                fish_rows = np.where(fish_mask[:, peak_x])[0]
-                target_y = float(fish_rows.mean()) if len(fish_rows) > 0 else h * 0.5
-            else:
-                target_y = h * 0.5
-
-            bar_band = min(
-                candidates,
-                key=lambda run: abs(((run[0] + run[1]) * 0.5) - target_y)
-                - 0.15 * (run[1] - run[0] + 1),
-            )
+                bar_band = min(
+                    candidates,
+                    key=lambda run: abs(((run[0] + run[1]) * 0.5) - target_y)
+                    - 0.25 * (run[1] - run[0] + 1),
+                )
 
         bar_detected = False
         bar_left: Optional[float] = None
         bar_right: Optional[float] = None
         bar_center: Optional[float] = None
         bar_width: Optional[float] = None
+        best_run: Optional[Tuple[int, int]] = None
 
         if bar_band is not None:
             y1, y2 = bar_band
             band_h = max(1, y2 - y1 + 1)
             band_white = white_mask[y1 : y2 + 1, :]
-            # A column belongs to the white bar if >=42% of band rows are white.
-            # This cleanly ignores the small gray <- -> arrows in the vertical middle.
+            # Solid white bar has >=65% vertical white fill (cleanly ignores mid <- ->
+            # arrows while rejecting hollow text letters like "Current Bait:")
             col_ratio = band_white.sum(axis=0) / float(band_h)
-            white_cols = col_ratio >= 0.42
+            white_cols = col_ratio >= 0.62
 
             # Bridge the narrow vertical slit created when the fish line overlaps the bar
-            max_gap = max(6, int(w * 0.038))
+            max_gap = max(6, int(w * 0.032))
             white_cols = self._bridge_small_gaps(white_cols, max_gap=max_gap)
 
             col_runs = self._find_contiguous_runs(white_cols)
-            # Filter out tiny noise specks (< 1.2% width)
-            min_bar_w = max(5, int(w * 0.012))
-            col_runs = [run for run in col_runs if (run[1] - run[0] + 1) >= min_bar_w]
+            min_bar_w = max(8, int(w * 0.014))
+            valid_runs = []
+            for run in col_runs:
+                rw = run[1] - run[0] + 1
+                if rw < min_bar_w or rw >= int(w * 0.88):
+                    continue
+                # Verify solid interior fill (rejects text bridged across letters)
+                if float(np.percentile(col_ratio[run[0] : run[1] + 1], 70)) < 0.72:
+                    continue
+                valid_runs.append(run)
 
-            if col_runs:
-                # Pick the widest bar segment (avoid picking accidental edge artifacts)
-                best_run = max(col_runs, key=lambda run: run[1] - run[0])
-                # Reject full-screen bright flashes (> 88% of ROI width)
-                if (best_run[1] - best_run[0] + 1) < int(w * 0.88):
-                    left_n = best_run[0] / max(1.0, float(w - 1))
-                    right_n = best_run[1] / max(1.0, float(w - 1))
+            if valid_runs:
+                best_run = max(valid_runs, key=lambda run: run[1] - run[0])
+                self._last_bar_band = (y1, y2)
+
+        # Stage B: Dimmed bar fallback when fish moves OUTSIDE the bar!
+        # In Roblox Fisch, the white bar dims to uniform warm-gray (~[76,69,54]) on
+        # the pure-black track ([5,5,8]) whenever the fish leaves the bar.
+        if best_run is None and (fish_detected or self._known_bar_width is not None):
+            if self._last_bar_band is not None:
+                dy1, dy2 = self._last_bar_band
+            else:
+                dy1, dy2 = max(0, int(h * 0.32)), min(h - 1, int(h * 0.92))
+            if (dy2 - dy1 + 1) >= max(10, int(h * 0.28)):
+                dr = r[dy1 : dy2 + 1]
+                dg = g[dy1 : dy2 + 1]
+                db_c = b[dy1 : dy2 + 1]
+                dcmax = c_max[dy1 : dy2 + 1]
+                dcmin = c_min[dy1 : dy2 + 1]
+
+                # Require a genuine jet-black track outside the dimmed bar
+                blk_cols = (
+                    ((dr <= 30) & (dg <= 30) & (db_c <= 38)).mean(axis=0) >= 0.70
+                ).sum()
+                if int(blk_cols) >= max(40, int(w * 0.10)):
+                    # Dimmed bar is smooth neutral/warm gray (brighter than black track,
+                    # dimmer than full white), excluding the slate-blue fish pill outside it!
+                    dim_mask = (
+                        (~fish_mask[dy1 : dy2 + 1])
+                        & (dr >= 48) & (dg >= 44) & (db_c >= 34)
+                        & (dcmax <= 205)
+                        & ((dcmax - dcmin) <= 44)
+                    )
+                    dim_ratio = dim_mask.mean(axis=0)
+                    # Check outer rows (top 25% + bottom 25%, arrow-free) for smooth UI fill
+                    dh = dim_mask.shape[0]
+                    oh = max(3, int(dh * 0.25))
+                    outer_lum = (
+                        (dr[:oh] + dg[:oh] + db_c[:oh]).astype(np.float32) / 3.0
+                    )
+                    outer_std = outer_lum.std(axis=0)
+                    dim_cols = (dim_ratio >= 0.72) & (outer_std <= 16.0)
+                    # Dimmed bar only appears when fish is OUTSIDE -> tiny gap bridge only,
+                    # so we never merge the nearby outside fish pill into the bar edge!
+                    dim_cols = self._bridge_small_gaps(dim_cols, max_gap=3)
+                    d_runs = self._find_contiguous_runs(dim_cols)
+                    min_bar_w = max(8, int(w * 0.014))
+                    valid_dim = [
+                        run
+                        for run in d_runs
+                        if min_bar_w <= (run[1] - run[0] + 1) < int(w * 0.88)
+                        and float(np.percentile(dim_ratio[run[0] : run[1] + 1], 70)) >= 0.80
+                    ]
+                    if valid_dim:
+                        best_run = max(valid_dim, key=lambda run: run[1] - run[0])
+
+        if best_run is not None:
+            left_n = best_run[0] / max(1.0, float(w - 1))
+            right_n = best_run[1] / max(1.0, float(w - 1))
+            width_n = right_n - left_n
+
+            # Spike guard: only suppress a 1-frame extreme white-slash expansion
+            # (>65% wider than established width). If a wider bar persists >=2 frames,
+            # accept it immediately (e.g. if rod/bar genuinely changed).
+            if (
+                fish_detected
+                and self._known_bar_width is not None
+                and len(self._width_samples) >= 10
+                and width_n > self._known_bar_width * 1.65
+                and self._last_bar_center is not None
+            ):
+                self._wide_spike_streak += 1
+                if self._wide_spike_streak == 1:
+                    prev_l = self._last_bar_center - self._known_bar_width * 0.5
+                    prev_r = self._last_bar_center + self._known_bar_width * 0.5
+                    if abs(left_n - prev_l) <= abs(right_n - prev_r):
+                        right_n = min(1.0, left_n + self._known_bar_width)
+                    else:
+                        left_n = max(0.0, right_n - self._known_bar_width)
+                    width_n = right_n - left_n
+                else:
+                    # Genuine wider bar persisted -> reset width memory to adapt
+                    self._width_samples.clear()
+                    self._known_bar_width = width_n
+                    self._wide_spike_streak = 0
+            else:
+                self._wide_spike_streak = 0
+
+            # Adaptive width estimation & edge-occlusion compensation
+            # CRITICAL: Only learn bar width when fish_detected is True so random
+            # white UI/text during WAITING can never poison _known_bar_width!
+            near_left_edge = fish_x is not None and abs(fish_x - left_n) < 0.025
+            near_right_edge = fish_x is not None and abs(fish_x - right_n) < 0.025
+
+            if fish_detected and not (near_left_edge or near_right_edge):
+                self._width_samples.append(width_n)
+                if len(self._width_samples) >= 3:
+                    self._known_bar_width = float(np.median(self._width_samples))
+                else:
+                    self._known_bar_width = width_n
+            elif (
+                fish_detected
+                and self._known_bar_width is not None
+                and width_n < self._known_bar_width * 0.92
+            ):
+                # Fish is covering one outer edge of the white bar
+                if near_left_edge and not near_right_edge:
+                    left_n = max(0.0, right_n - self._known_bar_width)
+                    width_n = right_n - left_n
+                elif near_right_edge and not near_left_edge:
+                    right_n = min(1.0, left_n + self._known_bar_width)
                     width_n = right_n - left_n
 
-                    # Spike guard: only suppress a 1-frame extreme white-slash expansion
-                    # (>65% wider than established width). If a wider bar persists >=2 frames,
-                    # accept it immediately (e.g. if rod/bar genuinely changed).
-                    if (
-                        fish_detected
-                        and self._known_bar_width is not None
-                        and len(self._width_samples) >= 10
-                        and width_n > self._known_bar_width * 1.65
-                        and self._last_bar_center is not None
-                    ):
-                        self._wide_spike_streak += 1
-                        if self._wide_spike_streak == 1:
-                            prev_l = self._last_bar_center - self._known_bar_width * 0.5
-                            prev_r = self._last_bar_center + self._known_bar_width * 0.5
-                            if abs(left_n - prev_l) <= abs(right_n - prev_r):
-                                right_n = min(1.0, left_n + self._known_bar_width)
-                            else:
-                                left_n = max(0.0, right_n - self._known_bar_width)
-                            width_n = right_n - left_n
-                        else:
-                            # Genuine wider bar persisted -> reset width memory to adapt
-                            self._width_samples.clear()
-                            self._known_bar_width = width_n
-                            self._wide_spike_streak = 0
-                    else:
-                        self._wide_spike_streak = 0
-
-                    # Adaptive width estimation & edge-occlusion compensation
-                    # CRITICAL: Only learn bar width when fish_detected is True so random
-                    # white UI/text during WAITING can never poison _known_bar_width!
-                    near_left_edge = fish_x is not None and abs(fish_x - left_n) < 0.025
-                    near_right_edge = fish_x is not None and abs(fish_x - right_n) < 0.025
-
-                    if fish_detected and not (near_left_edge or near_right_edge):
-                        self._width_samples.append(width_n)
-                        if len(self._width_samples) >= 3:
-                            self._known_bar_width = float(np.median(self._width_samples))
-                        else:
-                            self._known_bar_width = width_n
-                    elif (
-                        fish_detected
-                        and self._known_bar_width is not None
-                        and width_n < self._known_bar_width * 0.92
-                    ):
-                        # Fish is covering one outer edge of the white bar
-                        if near_left_edge and not near_right_edge:
-                            left_n = max(0.0, right_n - self._known_bar_width)
-                            width_n = right_n - left_n
-                        elif near_right_edge and not near_left_edge:
-                            right_n = min(1.0, left_n + self._known_bar_width)
-                            width_n = right_n - left_n
-
-                    bar_detected = True
-                    bar_left = left_n
-                    bar_right = right_n
-                    bar_width = width_n
-                    bar_center = (left_n + right_n) * 0.5
-                    self._last_bar_center = bar_center
+            bar_detected = True
+            bar_left = left_n
+            bar_right = right_n
+            bar_width = width_n
+            bar_center = (left_n + right_n) * 0.5
+            self._last_bar_center = bar_center
 
         # If a tiny bar is momentarily 100% occluded by the fish line, keep center on fish
         if fish_detected and not bar_detected and self._known_bar_width is not None:
@@ -1879,27 +1941,47 @@ class BladeOfGlorpDetector(BarDetector):
 
         # ------------------------------------------------------------------
         # 2. Detect fish vertical pill:
-        #    Stage A: full-height dark-olive pill cutting cleanly through bar
+        #    Stage A: full-height vertical pill cutting cleanly through bar.
+        #    Covers ALL 3 Blade Of Glorp pill states:
+        #      - Standard dark-olive pill (~RGB 86,107,60)
+        #      - Passive slash jet-black pill (~RGB 0,0,0)
+        #      - Passive stun bright-white pill (~RGB 245,245,245)
+        #    Checking top+bottom bar rows cleanly avoids mid-row <- / -> arrows!
         # ------------------------------------------------------------------
         fish_x: Optional[float] = None
         fish_conf = 0.0
 
-        # Pill inside bar is solid dark olive (~RGB 86,107,60) spanning >=72% of bar height
-        # (internal <- / -> arrows only span ~35% of height and are much brighter!)
-        pill_mask = (
+        pill_dark = (
             (~lime_mask)
-            & (r >= 25) & (r <= 140)
-            & (g >= 35) & (g <= 160)
-            & (b >= 20) & (b <= 115)
-            & ((g - r) >= -4)
-            & ((g - b) >= 8)
+            & (r <= 145)
+            & (g <= 165)
+            & (b <= 125)
         )
-        col_pill = pill_mask.mean(axis=0)
+        # Bright-white stun pill has neutral RGB (low G-B), unlike lime bar (G-B >= 75)
+        pill_white = (
+            (~lime_mask)
+            & (r >= 195)
+            & (g >= 195)
+            & (b >= 190)
+            & ((g - b) <= 38)
+            & ((r - b) <= 38)
+        )
+        pill_mask = pill_dark | pill_white
+
+        # Evaluate full-bar coverage AND arrow-free outer rows (top 32% + bottom 32%)
+        bh = pill_mask.shape[0]
+        outer_h = max(3, int(bh * 0.32))
+        col_pill_full = pill_mask.mean(axis=0)
+        col_pill_outer = 0.5 * (
+            pill_mask[:outer_h].mean(axis=0) + pill_mask[-outer_h:].mean(axis=0)
+        )
+        col_pill = np.minimum(col_pill_full, col_pill_outer)
+
         in_slice = col_pill[bl : br + 1]
-        in_mask = in_slice >= 0.68
+        in_mask = in_slice >= 0.62
         in_runs = NormalWhiteBarDetector._find_contiguous_runs(in_mask)
 
-        # Collect valid narrow pill runs (width 3..16 px at 1080p, scaled by w)
+        # Collect valid narrow pill runs (width 2..16 px at 1080p, scaled by w)
         max_pill_w = max(14, int(w * 0.022))
         candidates: list[Tuple[float, float]] = []
         for ps, pe in in_runs:
@@ -1946,7 +2028,7 @@ class BladeOfGlorpDetector(BarDetector):
             )
             ic_col = icon_mask.sum(axis=0).astype(np.float32)
 
-            # Protruding dark pill top cap in rows ~20%..30% of ROI height
+            # Protruding pill top cap in rows ~19%..30% of ROI height (dark OR white stun!)
             cap_y1 = max(0, int(h * 0.19))
             cap_y2 = max(cap_y1 + 2, int(h * 0.30))
             cap = frame_rgb[cap_y1:cap_y2]
@@ -1954,10 +2036,8 @@ class BladeOfGlorpDetector(BarDetector):
             cg = cap[:, :, 1].astype(np.int16)
             cb = cap[:, :, 2].astype(np.int16)
             cap_dark = (
-                (cr >= 25) & (cr <= 85)
-                & (cg >= 32) & (cg <= 98)
-                & (cb >= 25) & (cb <= 85)
-                & (cg >= cr - 2)
+                ((cr <= 88) & (cg <= 102) & (cb <= 88))
+                | ((cr >= 200) & (cg >= 200) & (cb >= 195) & ((cg - cb) <= 35))
             ).mean(axis=0).astype(np.float32)
 
             win = max(11, int(w * 0.024))
@@ -1970,8 +2050,12 @@ class BladeOfGlorpDetector(BarDetector):
             p_cap = np.pad(cap_dark, (2, 2), mode="constant")
             cap_s = np.convolve(p_cap, np.ones(k5, dtype=np.float32) / k5, mode="valid")
 
-            # Score columns outside bar (and slightly overlapping bar edges)
+            # Score columns strictly OUTSIDE the inner lime bar (prevents false lock
+            # onto the bar's own bright-lime glow above its right edge!)
             combined = ic_win * (0.45 + 0.85 * cap_s)
+            pad_in = max(6, int(w * 0.012))
+            if (br - bl) > 2 * pad_in:
+                combined[bl + pad_in : br - pad_in + 1] = 0.0
             # Ignore far 1.5% border margins
             em = max(4, int(w * 0.015))
             combined[:em] = 0.0

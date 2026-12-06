@@ -476,10 +476,11 @@ class FishingBot:
                         continue
 
                     elif state == BotState.WAITING:
-                        # Require 2 consecutive frames with fish + bar to enter REELING
+                        # Require 3 consecutive frames (~30ms) with fish + bar so the
+                        # entrance slide-in finishes before the first REELING click fires
                         if det.fish_detected and det.bar_detected:
                             confirm_frames += 1
-                            if confirm_frames >= 2:
+                            if confirm_frames >= 3:
                                 exited_nav = self._exit_ui_navigation()
                                 if exited_nav:
                                     # Brief settle pause so Roblox finishes closing UI Nav
@@ -575,27 +576,27 @@ class FishingBot:
                                 det.excl_x = None
                             self._set_mouse(ctrl.hold_mouse)
 
-                            # Safe stuck-at-edge watchdog (ONLY triggers if bar is truly
-                            # motionless while fish is clearly outside the bar for 0.35s!)
+                            # Universal stuck-at-wall watchdog (works equally fast on wide
+                            # bars like Halibut/Glorp/Masterline AND narrow normal bars!):
+                            # If controller clearly wants to move the bar (|signal| >= 0.08)
+                            # away from a wall, yet bar_center hasn't moved 0.012 after 0.18s,
+                            # Roblox swallowed a mouse_down/up edge -> immediately re-sync!
                             reclicked = False
-                            if (
-                                det.bar_detected
-                                and det.fish_detected
-                                and det.bar_center is not None
-                                and det.fish_x is not None
-                            ):
+                            if det.bar_detected and det.bar_center is not None:
                                 bc = det.bar_center
                                 bw = det.bar_width if det.bar_width is not None else 0.14
-                                fish_outside_bar = abs(det.fish_x - bc) > (bw * 0.45)
                                 at_right_wall = bc >= (1.0 - bw * 0.5 - 0.035)
                                 at_left_wall = bc <= (bw * 0.5 + 0.035)
-                                can_move = (
-                                    (ctrl.hold_mouse and not at_right_wall)
-                                    or ((not ctrl.hold_mouse) and not at_left_wall)
+                                strong_intent = (
+                                    (ctrl.hold_mouse and ctrl.signal >= 0.08 and not at_right_wall)
+                                    or (
+                                        (not ctrl.hold_mouse)
+                                        and ctrl.signal <= -0.08
+                                        and not at_left_wall
+                                    )
                                 )
                                 if (
-                                    not fish_outside_bar
-                                    or not can_move
+                                    not strong_intent
                                     or stuck_hold_val != ctrl.hold_mouse
                                     or stuck_start_bar is None
                                 ):
@@ -604,14 +605,14 @@ class FishingBot:
                                     stuck_start_bar = bc
                                 else:
                                     moved_ok = (
-                                        (bc > stuck_start_bar + 0.015)
+                                        (bc > stuck_start_bar + 0.012)
                                         if ctrl.hold_mouse
-                                        else (bc < stuck_start_bar - 0.015)
+                                        else (bc < stuck_start_bar - 0.012)
                                     )
                                     if moved_ok:
                                         stuck_since_t = now
                                         stuck_start_bar = bc
-                                    elif (now - stuck_since_t) >= 0.35 and (now - last_reclick_t) >= 0.45:
+                                    elif (now - stuck_since_t) >= 0.18 and (now - last_reclick_t) >= 0.25:
                                         self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
                                         self._controller._bar_vel = 0.0
                                         stuck_since_t = now
