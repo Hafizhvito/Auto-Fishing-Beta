@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
+import time
 from typing import Optional, Tuple
 
 import numpy as np
@@ -22,12 +23,20 @@ class DetectionResult:
     bar_width: Optional[float] = None     # Normalized 0.0..1.0
     fish_confidence: float = 0.0          # 0.0..1.0
     excl_x: Optional[float] = None        # Optional Halibut (!) badge X (0.0..1.0)
+    # Optional Metronome / Clock-Dial mechanic fields (e.g. Lullaby rod & its Compositions)
+    metronome_active: bool = False
+    metronome_angle: Optional[float] = None      # Needle angle in degrees (0=left 9h, 90=top 12h, 180=right 3h)
+    metronome_in_zone: bool = False              # True when needle (with lead) is inside a target box
+    metronome_zone_id: Optional[int] = None      # Quantized zone identifier (for 1-click-per-pass latch)
+    metronome_box_count: int = 0                 # Number of target boxes currently detected on arch
 
 
 class BarDetector(ABC):
     """Base interface so future skinned-bar detectors can plug in cleanly."""
 
     needs_above_strip: bool = False
+    above_strip_height_ratio: float = 1.08
+    above_strip_width_ratio: float = 0.0
 
     @abstractmethod
     def reset(self) -> None:
@@ -2119,6 +2128,450 @@ class BladeOfGlorpDetector(BarDetector):
         )
 
 
+class LullabyDetector(BarDetector):
+    """Modular polar-arch metronome detector for Lullaby rod (all Compositions & skins).
+
+    Calibrated on Lullaby [Nameless Illuminator] (Resistant Composition, 761 frames +
+    full-arch 1080p capture), and architected generically for ALL Lullaby Composition
+    modes (1 box, 2 boxes, 3 boxes at 9/12/3 o'clock, or any custom box angles):
+
+    - Captures the full 180-deg semi-circular clock dial directly above the track ROI
+      in a single BitBlt (`above_strip_width_ratio = 0.27`).
+    - Dynamically discovers EVERY bright target box along the jet-black semi-circular
+      arch (`R_in = 0.1716*W .. R_out = 0.2061*W`, center `(0.500*W, 0.526*H)`).
+    - Tracks the sweeping clock needle angle (0=9h, 90=12h, 180=3h) via vivid
+      coral-orange spear color + bright-on-black arch contrast, estimates smooth angular
+      velocity, and applies ~28ms lead compensation so clicks land dead-center!
+    - Also tracks the warm peach-cream player bar (up to 100% Control width!) and
+      pinkish-coral fish indicator pill so hybrid bar-tracking works even on narrower bars.
+    """
+
+    needs_above_strip: bool = True
+    above_strip_height_ratio: float = 3.10
+    above_strip_width_ratio: float = 0.27
+
+    _ANGLES_DEG = np.linspace(2.0, 178.0, 177, dtype=np.float32)
+
+    def __init__(self) -> None:
+        self._cache_key: Optional[Tuple[int, int, int]] = None
+        self._arch_x: Optional[np.ndarray] = None
+        self._arch_y: Optional[np.ndarray] = None
+        self._arch_valid: Optional[np.ndarray] = None
+        self._mid_x: Optional[np.ndarray] = None
+        self._mid_y: Optional[np.ndarray] = None
+        self._mid_valid: Optional[np.ndarray] = None
+        self._far_x: Optional[np.ndarray] = None
+        self._far_y: Optional[np.ndarray] = None
+        self._far_valid: Optional[np.ndarray] = None
+
+        self._box_ema: Optional[np.ndarray] = None
+        self._arch_lum_base: Optional[np.ndarray] = None
+        self._prev_angle: Optional[float] = None
+        self._prev_angle_t: Optional[float] = None
+        self._omega_dps: float = 0.0  # angular velocity in deg/sec
+        self._lost_t: float = 0.0
+        self._still_t: float = 0.0
+        self._last_fish_x: Optional[float] = None
+
+    def reset(self) -> None:
+        self._box_ema = None
+        self._arch_lum_base = None
+        self._prev_angle = None
+        self._prev_angle_t = None
+        self._omega_dps = 0.0
+        self._lost_t = 0.0
+        self._still_t = 0.0
+        self._last_fish_x = None
+
+    @staticmethod
+    def _ring_highpass(sig: np.ndarray, inner: int = 5, outer: int = 16) -> np.ndarray:
+        """O(N) 2-sided flanking-mean subtraction: kills wide halos/sky, keeps sharp 3-5 deg needle."""
+        n = len(sig)
+        pad = np.pad(sig, outer, mode="edge")
+        cs = np.concatenate(([0.0], np.cumsum(pad, dtype=np.float64)))
+        idx = np.arange(outer, outer + n)
+        # Left flank [idx - outer .. idx - inner) + Right flank (idx + inner .. idx + outer]
+        l_sum = cs[idx - inner] - cs[idx - outer]
+        r_sum = cs[idx + outer + 1] - cs[idx + inner + 1]
+        bg = (l_sum + r_sum) / float(2 * (outer - inner))
+        return np.maximum(0.0, sig - bg.astype(np.float32))
+
+    @staticmethod
+    def _spear_band_score(
+        comb_rgb: np.ndarray,
+        gx: np.ndarray,
+        gy: np.ndarray,
+        gv: np.ndarray,
+    ) -> np.ndarray:
+        """Peak coral-orange spear signal per angle across a radial band."""
+        p = comb_rgb[gy, gx].astype(np.float32)
+        pr, pg, pb = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+        warm = np.clip((pr - pb) - 25.0, 0.0, 180.0) * np.clip((pr - 160.0) / 60.0, 0.0, 1.0)
+        rg_ok = np.where((pr >= pg - 5.0) & (pg >= pb - 5.0), 1.0, 0.2)
+        return (warm * rg_ok * gv).max(axis=1)
+
+    def _ensure_polar_grid(self, comb_h: int, above_h: int, roi_h: int, w: int) -> None:
+        key = (comb_h, above_h, w)
+        if self._cache_key == key:
+            return
+        self._cache_key = key
+
+        cx = w * 0.5003
+        cy = float(above_h) + roi_h * 0.526
+        r_in = w * 0.1716
+        r_out = w * 0.2061
+
+        th = np.deg2rad(self._ANGLES_DEG)[:, None]  # (A, 1)
+        ca = -np.cos(th)
+        sa = np.sin(th)
+
+        def _make_ring(r_vals: np.ndarray, max_y_lim: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            rx_g = np.round(cx + ca * r_vals[None, :]).astype(np.int32)
+            ry_g = np.round(cy - sa * r_vals[None, :]).astype(np.int32)
+            val = (rx_g >= 0) & (rx_g < w) & (ry_g >= 0) & (ry_g <= max_y_lim)
+            return np.clip(rx_g, 0, w - 1), np.clip(ry_g, 0, comb_h - 1), val
+
+        # 1. Arch track sampling grid (strictly inside black arch ring R_in..R_out, above peach bar)
+        arch_max_y = max(0, above_h - 4)
+        arch_rs = np.linspace(r_in + max(3.0, w * 0.005), r_out - max(3.0, w * 0.005), 7, dtype=np.float32)
+        self._arch_x, self._arch_y, self._arch_valid = _make_ring(arch_rs, arch_max_y)
+
+        # 2. Outer spear shaft & tip bands (STRICTLY above peach bar so warm bar never mimics needle!)
+        mid_rs = np.linspace(r_out + 4.0, r_out + w * 0.024, 6, dtype=np.float32)
+        far_rs = np.linspace(r_out + w * 0.022, r_out + w * 0.048, 6, dtype=np.float32)
+        self._mid_x, self._mid_y, self._mid_valid = _make_ring(mid_rs, arch_max_y)
+        self._far_x, self._far_y, self._far_valid = _make_ring(far_rs, arch_max_y)
+
+    def detect(
+        self,
+        frame_rgb: np.ndarray,
+        above_strip_rgb: Optional[np.ndarray] = None,
+    ) -> DetectionResult:
+        h, w, _ = frame_rgb.shape
+        if h < 12 or w < 60:
+            return DetectionResult()
+
+        # ------------------------------------------------------------------
+        # 1. Detect Lullaby warm peach-cream player bar (can be up to 100% W!)
+        # ------------------------------------------------------------------
+        ty1 = max(0, int(h * 0.24))
+        ty2 = min(h, max(ty1 + 6, int(h * 0.84)))
+        band = frame_rgb[ty1:ty2]
+        r = band[:, :, 0].astype(np.int16)
+        g = band[:, :, 1].astype(np.int16)
+        b = band[:, :, 2].astype(np.int16)
+
+        # Warm peach-cream bar interior (~RGB 250, 215, 165) — also tolerant to
+        # slightly cooler/warmer Lullaby skins (bright high-R warm bar)
+        peach_mask = (
+            (r >= 215)
+            & (g >= 170)
+            & (b >= 115)
+            & ((r - b) >= 18)
+            & ((g - b) >= 10)
+            & ((r - g) <= 55)
+        )
+        col_peach = peach_mask.mean(axis=0)
+        bar_cols = col_peach >= 0.45
+        # Bridge center crossed-spears emblem & vertical fish pill cleanly
+        bar_cols = NormalWhiteBarDetector._bridge_small_gaps(
+            bar_cols, max_gap=max(16, int(w * 0.085))
+        )
+        runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
+        min_w_px = max(36, int(w * 0.08))
+        valid_runs = [
+            run
+            for run in runs
+            if (run[1] - run[0] + 1) >= min_w_px
+            and float(np.percentile(col_peach[run[0] : run[1] + 1], 70)) >= 0.70
+        ]
+        if not valid_runs:
+            return DetectionResult()
+
+        best_run = max(valid_runs, key=lambda run: run[1] - run[0])
+        bl, br = best_run
+        bar_left = bl / float(w - 1)
+        bar_right = br / float(w - 1)
+        bar_center = 0.5 * (bar_left + bar_right)
+        bar_width = max(0.06, bar_right - bar_left)
+
+        # ------------------------------------------------------------------
+        # 2. Detect pinkish-coral vertical fish indicator pill inside/outside bar
+        # ------------------------------------------------------------------
+        # Fish pill has stronger R-G (>=34) & warm coral-pink hue distinct from peach bar
+        fr = frame_rgb[:, :, 0].astype(np.int16)
+        fg = frame_rgb[:, :, 1].astype(np.int16)
+        fb = frame_rgb[:, :, 2].astype(np.int16)
+        fish_m = (
+            (fr >= 205)
+            & (fg >= 105) & (fg <= 198)
+            & (fb >= 95) & (fb <= 195)
+            & ((fr - fg) >= 34)
+            & ((fr - fb) >= 40)
+        )
+        col_fish = fish_m[max(0, int(h * 0.12)) : min(h, int(h * 0.92))].mean(axis=0).astype(np.float32)
+        if w >= 5:
+            sm_f = 0.25 * np.roll(col_fish, 1) + 0.50 * col_fish + 0.25 * np.roll(col_fish, -1)
+        else:
+            sm_f = col_fish
+        em = max(4, int(w * 0.015))
+        sm_f[:em] = 0.0
+        sm_f[-em:] = 0.0
+        fpx = int(np.argmax(sm_f))
+        fish_x: Optional[float] = None
+        fish_detected = False
+        fish_conf = 0.0
+        if float(sm_f[fpx]) >= 0.35:
+            fish_x = fpx / float(w - 1)
+            fish_detected = True
+            fish_conf = min(1.0, float(sm_f[fpx]) / 0.70)
+            self._last_fish_x = fish_x
+        elif self._last_fish_x is not None:
+            fish_x = self._last_fish_x
+            fish_detected = True
+            fish_conf = 0.25
+        else:
+            # On 95-100% wide Lullaby bars, keep center fallback so REELING enters cleanly
+            fish_x = bar_center
+            fish_detected = True
+            fish_conf = 0.30
+
+        # ------------------------------------------------------------------
+        # 3. Polar 180-deg Semi-Circular Clock Dial + Target Boxes + Needle
+        # ------------------------------------------------------------------
+        metronome_active = False
+        needle_deg: Optional[float] = None
+        in_zone = False
+        zone_id: Optional[int] = None
+        box_count = 0
+
+        if above_strip_rgb is not None and above_strip_rgb.shape[0] >= 24 and above_strip_rgb.shape[1] == w:
+            above_h = above_strip_rgb.shape[0]
+            # Zero-copy! All polar rings stay strictly inside above_strip_rgb (y <= above_h - 4)
+            comb_rgb = above_strip_rgb
+            self._ensure_polar_grid(above_h, above_h, h, w)
+
+            # A) Sample the black circular arch ring (R_in..R_out)
+            a_rgb = comb_rgb[self._arch_y, self._arch_x].astype(np.float32)  # (A, 9, 3)
+            a_val = self._arch_valid
+            a_val_cnt = np.maximum(1.0, a_val.sum(axis=1).astype(np.float32))
+            a_lum_px = a_rgb.mean(axis=2)  # (A, 9)
+            a_lum = np.where(a_val, a_lum_px, 0.0).sum(axis=1) / a_val_cnt
+
+            # Verify genuine black semi-circular arch is present (kills ALL idle FPs!)
+            arch_valid_angles = a_val.any(axis=1)
+            if arch_valid_angles.any():
+                dark_arch_frac = float((a_lum[arch_valid_angles] <= 32.0).mean())
+            else:
+                dark_arch_frac = 0.0
+
+            if dark_arch_frac >= 0.20:
+                metronome_active = True
+
+                # B) Radial-Continuity High-Pass Spear Tracker + Kinematic Tracking Gate!
+                # Run needle tracking FIRST so we can mask out the needle's bright white core
+                # before updating stationary target boxes (prevents slow needle turnarounds
+                # or frame-1 needle positions from ever creating a fake target box!).
+                sm = self._ring_highpass(
+                    self._spear_band_score(comb_rgb, self._mid_x, self._mid_y, self._mid_valid)
+                )
+                sf = self._ring_highpass(
+                    self._spear_band_score(comb_rgb, self._far_x, self._far_y, self._far_valid)
+                )
+                sa_s = self._ring_highpass(
+                    self._spear_band_score(comb_rgb, self._arch_x, self._arch_y, self._arch_valid)
+                )
+                cont = np.sqrt(sm * sf) + 0.50 * np.sqrt(sa_s * sm)
+
+                # Skin-agnostic fallback: any non-orange bright needle crossing empty black arch
+                prev_box_mask = (
+                    (self._box_ema >= 0.44) & arch_valid_angles
+                    if self._box_ema is not None and self._box_ema.shape == a_lum.shape
+                    else np.zeros_like(arch_valid_angles)
+                )
+                arch_needle = np.where(
+                    (~prev_box_mask) & arch_valid_angles,
+                    np.maximum(0.0, a_lum - 35.0) * 0.25,
+                    0.0,
+                )
+                n_score = cont + self._ring_highpass(arch_needle, inner=4, outer=12)
+
+                now_t = float(time.perf_counter())
+                dt_a = (now_t - self._prev_angle_t) if self._prev_angle_t is not None else 0.05
+                # Guard tight-loop offline replay where dt_a < 4ms
+                eff_dt = max(0.010, min(0.18, dt_a)) if dt_a >= 0.004 else 0.060
+
+                best_ai: Optional[int] = None
+                if self._prev_angle is not None and self._lost_t < 0.25:
+                    pred_now = max(2.0, min(178.0, self._prev_angle + self._omega_dps * min(eff_dt, 0.10)))
+                    gate = max(38.0, 720.0 * eff_dt)
+                    g_mask = np.abs(self._ANGLES_DEG - pred_now) <= gate
+                    gated = np.where(g_mask, n_score, 0.0)
+                    cand_i = int(np.argmax(gated))
+                    if float(gated[cand_i]) >= 26.0:
+                        best_ai = cand_i
+                        self._lost_t = 0.0
+                    else:
+                        # Needle likely hugging 0..3 or 177..180 horizontal endpoint turnaround
+                        self._lost_t += eff_dt
+                        needle_deg = float(pred_now)
+
+                if best_ai is None and needle_deg is None:
+                    cand_i = int(np.argmax(n_score))
+                    if float(n_score[cand_i]) >= 30.0:
+                        best_ai = cand_i
+                        self._lost_t = 0.0
+
+                if best_ai is not None:
+                    # Sub-degree weighted centroid around sharp peak
+                    wl = max(0, best_ai - 3)
+                    wr = min(len(n_score), best_ai + 4)
+                    wts = np.maximum(0.0, n_score[wl:wr] - 8.0)
+                    wsum = float(wts.sum())
+                    if wsum > 0.0:
+                        needle_deg = float((self._ANGLES_DEG[wl:wr] * wts).sum() / wsum)
+                    else:
+                        needle_deg = float(self._ANGLES_DEG[best_ai])
+
+                    if self._prev_angle is not None and self._prev_angle_t is not None:
+                        delta_a = abs(needle_deg - self._prev_angle)
+                        # Anti-static-lock: a live metronome needle NEVER freezes in place
+                        # for > 180ms; if stuck on a static decoration, release lock cleanly!
+                        if delta_a < 1.2:
+                            self._still_t += eff_dt
+                            if self._still_t >= 0.18:
+                                self._lost_t = 1.0
+                                self._still_t = 0.0
+                        else:
+                            self._still_t = 0.0
+                        if 0.006 <= dt_a <= 0.18 and delta_a >= 0.3:
+                            inst_w = max(-520.0, min(520.0, (needle_deg - self._prev_angle) / dt_a))
+                            self._omega_dps = 0.50 * self._omega_dps + 0.50 * inst_w
+                        elif dt_a > 0.18:
+                            self._omega_dps = 0.0
+                    self._prev_angle = needle_deg
+                    self._prev_angle_t = now_t
+
+                # C) Detect stationary bright target boxes/arcs along the 180-deg arch!
+                # Supports ANY Composition: 1 box (Strengthening Melody), 3 boxes (Resistant),
+                # 90-deg half-arch (Quickening Symphony), 5 boxes, or switching layouts.
+                # Mask out BOTH warm-orange pixels AND +-9 deg around the live needle so the
+                # needle's bright white core NEVER creates a fake box during slow turnarounds!
+                ar, ag, ab = a_rgb[:, :, 0], a_rgb[:, :, 1], a_rgb[:, :, 2]
+                is_warm_needle_px = (ar >= 175.0) & ((ar - ab) >= 42.0)
+                non_needle_bright = np.where(a_val & (~is_warm_needle_px) & (a_lum_px >= 82.0), 1.0, 0.0)
+                box_inst = non_needle_bright.sum(axis=1) / a_val_cnt
+
+                near_needle = (
+                    (np.abs(self._ANGLES_DEG - needle_deg) <= 8.5)
+                    if needle_deg is not None
+                    else np.zeros_like(arch_valid_angles)
+                )
+
+                if self._box_ema is None or self._box_ema.shape != box_inst.shape:
+                    # Frame 1: initialize outside needle (0.55x so persistent boxes lock by
+                    # frame 2 while single-frame flashes cannot linger!)
+                    self._box_ema = np.where(near_needle, 0.0, 0.55 * box_inst).astype(np.float32)
+                else:
+                    # Freeze EMA inside +-8.5 deg of needle so needle neither creates fake boxes
+                    # nor erodes real boxes; outside needle, decay swiftly (0.35) so transient
+                    # white particles/flashes or switching zones clear within 2 frames!
+                    updated = np.where(
+                        box_inst >= self._box_ema,
+                        0.32 * box_inst + 0.68 * self._box_ema,
+                        0.35 * box_inst + 0.65 * self._box_ema,
+                    )
+                    self._box_ema = np.where(near_needle, self._box_ema, updated)
+
+                # Track running dimmed luminance baseline per angle to detect built-in
+                # Lullaby zone-glow (+45..+55 luminance when needle is physically inside a zone)
+                if self._arch_lum_base is None or self._arch_lum_base.shape != a_lum.shape:
+                    self._arch_lum_base = a_lum.copy()
+                else:
+                    self._arch_lum_base = np.where(
+                        a_lum < self._arch_lum_base,
+                        0.28 * a_lum + 0.72 * self._arch_lum_base,
+                        0.015 * a_lum + 0.985 * self._arch_lum_base,
+                    )
+
+                # Any bright segment >= 6 degrees wide on the black arch is a target zone
+                box_mask = (self._box_ema >= 0.44) & arch_valid_angles
+                # Bridge gap cleanly where the +-8.5 deg needle mask bisects a box on frame 1!
+                box_mask = NormalWhiteBarDetector._bridge_small_gaps(box_mask, max_gap=18)
+                b_runs = NormalWhiteBarDetector._find_contiguous_runs(box_mask)
+                boxes: list[Tuple[float, float]] = []
+                for bs_i, be_i in b_runs:
+                    if (be_i - bs_i + 1) >= 6:
+                        bs_d = float(self._ANGLES_DEG[bs_i])
+                        be_d = float(self._ANGLES_DEG[be_i])
+                        # Endpoint extension: zones reaching the horizontal wall (e.g.
+                        # Quickening Symphony 0..90 deg or Resistant 9h/3h boxes) continue
+                        # all the way to 0/180 deg behind the top rim of the peach bar!
+                        if bs_d <= 17.0:
+                            bs_d = 0.0
+                        if be_d >= 163.0:
+                            be_d = 180.0
+                        boxes.append((bs_d, be_d))
+                box_count = len(boxes)
+
+                if needle_deg is not None:
+                    # Predict 22ms ahead for narrow boxes; use actual angle for wide arcs
+                    # (wide arcs like Quickening Symphony 0..90 deg have ~350ms dwell so
+                    # using actual angle guarantees ZERO early off-beat clicks at the border!)
+                    pred_deg = max(0.0, min(180.0, needle_deg + self._omega_dps * 0.022))
+                    for bs_d, be_d in boxes:
+                        bw_d = be_d - bs_d
+                        if bw_d >= 35.0:
+                            lo_d = 0.0 if bs_d <= 0.5 else (bs_d + 6.0)
+                            hi_d = 180.0 if be_d >= 179.5 else (be_d - 6.0)
+                            if lo_d <= needle_deg <= hi_d:
+                                in_zone = True
+                                zone_id = int(round(0.5 * (bs_d + be_d) / 12.0))
+                                break
+                        else:
+                            open_pad = min(2.0, bw_d * 0.12)
+                            lo_d = 0.0 if bs_d <= 0.5 else (bs_d + open_pad)
+                            hi_d = 180.0 if be_d >= 179.5 else (be_d - open_pad)
+                            # Require actual needle within 8 deg of box so omega spikes never misfire
+                            if (lo_d <= pred_deg <= hi_d) and ((bs_d - 8.0) <= needle_deg <= (be_d + 8.0)):
+                                in_zone = True
+                                zone_id = int(round(0.5 * (bs_d + be_d) / 12.0))
+                                break
+
+                    # Self-calibrating zone-glow safety: if needle was momentarily occluded at
+                    # an extreme horizontal wall (<6 deg or >174 deg) while a wall-touching
+                    # zone is actively glowing +24 lum brighter than its dimmed baseline,
+                    # preserve in_zone so controller never unlatches mid-turnaround!
+                    if not in_zone and self._lost_t > 0.0:
+                        for bs_d, be_d in boxes:
+                            if (bs_d <= 0.5 and needle_deg <= 24.0) or (be_d >= 179.5 and needle_deg >= 156.0):
+                                z_m = (self._ANGLES_DEG >= max(16.0, bs_d)) & (self._ANGLES_DEG <= min(164.0, be_d)) & arch_valid_angles
+                                if z_m.any() and float((a_lum[z_m] - self._arch_lum_base[z_m]).mean()) >= 24.0:
+                                    in_zone = True
+                                    zone_id = int(round(0.5 * (bs_d + be_d) / 12.0))
+                                    break
+            else:
+                # No black arch visible -> reject idle false positive!
+                return DetectionResult()
+
+        return DetectionResult(
+            active=True,
+            fish_detected=fish_detected,
+            bar_detected=True,
+            fish_x=fish_x,
+            bar_left=bar_left,
+            bar_right=bar_right,
+            bar_center=bar_center,
+            bar_width=bar_width,
+            fish_confidence=fish_conf,
+            metronome_active=metronome_active,
+            metronome_angle=needle_deg,
+            metronome_in_zone=in_zone,
+            metronome_zone_id=zone_id,
+            metronome_box_count=box_count,
+        )
+
+
 def create_detector(mode: str = "normal_white") -> BarDetector:
     """Factory for bar detectors (normal, verified rod profiles, or universal)."""
     if mode == "normal_white":
@@ -2133,6 +2586,8 @@ def create_detector(mode: str = "normal_white") -> BarDetector:
         return MasterlineDetector()
     if mode == "blade_of_glorp":
         return BladeOfGlorpDetector()
+    if mode == "lullaby":
+        return LullabyDetector()
     if mode in ("olympian", "halibut", "angel_gold", "skeleton_bone", "nova_guitar", "paradise"):
         return ColorProfileBarDetector(mode)
     if mode == "universal_skin":

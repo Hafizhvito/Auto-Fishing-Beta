@@ -61,6 +61,7 @@ DETECTOR_LABELS = {
     "olympian_godbreaker": "Olympian Godbreaker (Default / Angel's)",
     "masterline": "Masterline (Default / Lucis Seraphim)",
     "blade_of_glorp": "Blade Of Glorp (Default / Mastery)",
+    "lullaby": "Lullaby (Metronome / Compositions)",
     "universal_skin": "Universal / Auto",
 }
 DETECTOR_LABEL_TO_KEY = {v: k for k, v in DETECTOR_LABELS.items()}
@@ -71,6 +72,7 @@ DETECTOR_NOTES = {
     "olympian_godbreaker": "Note: Support Default (Bar Putih) & Angel's Minigame (Silver-Putih).",
     "masterline": "Note: Support Default (Pastel Cream-Cyan) & Sanctuarium Lucis Seraphim (Emas).",
     "blade_of_glorp": "Note: Support Default & Mastery (bar lime-hijau, kebal efek slash laser).",
+    "lullaby": "Note: Auto-klik jarum jam saat masuk zona target (Resistant, Quickening Symphony, & Composition lain).",
 }
 
 

@@ -360,7 +360,11 @@ class FishingBot:
                     above_rgb: Optional[np.ndarray] = None
                     try:
                         if want_above:
-                            strip_h = max(24, int(roi_mon["height"] * 1.08))
+                            strip_h = max(
+                                24,
+                                int(roi_mon["height"] * detector.above_strip_height_ratio),
+                                int(roi_mon["width"] * detector.above_strip_width_ratio),
+                            )
                             comb_top = max(0, roi_mon["top"] - strip_h)
                             actual_above_h = roi_mon["top"] - comb_top
                             comb_mon = {
@@ -577,12 +581,15 @@ class FishingBot:
                             self._set_mouse(ctrl.hold_mouse)
 
                             # Universal stuck-at-wall watchdog (works equally fast on wide
-                            # bars like Halibut/Glorp/Masterline AND narrow normal bars!):
-                            # If controller clearly wants to move the bar (|signal| >= 0.08)
-                            # away from a wall, yet bar_center hasn't moved 0.012 after 0.18s,
-                            # Roblox swallowed a mouse_down/up edge -> immediately re-sync!
+                            # bars like Halibut/Glorp/Masterline AND narrow normal bars!).
+                            # Skipped in metronome mode (e.g. Lullaby) where clicks MUST only
+                            # fire on-beat inside target boxes!
                             reclicked = False
-                            if det.bar_detected and det.bar_center is not None:
+                            if (
+                                not det.metronome_active
+                                and det.bar_detected
+                                and det.bar_center is not None
+                            ):
                                 bc = det.bar_center
                                 bw = det.bar_width if det.bar_width is not None else 0.14
                                 at_right_wall = bc >= (1.0 - bw * 0.5 - 0.035)
@@ -620,7 +627,13 @@ class FishingBot:
                                         last_reclick_t = now
                                         reclicked = True
 
-                            if reclicked:
+                            if det.metronome_active:
+                                ang_txt = f"{det.metronome_angle:.0f}°" if det.metronome_angle is not None else "-"
+                                if ctrl.metronome_hit or ctrl.hold_mouse:
+                                    reel_msg = f"Lullaby Metronome: {ang_txt} [KLIK TARGET!] ({det.metronome_box_count} kotak)"
+                                else:
+                                    reel_msg = f"Lullaby Metronome: {ang_txt} ({det.metronome_box_count} kotak)"
+                            elif reclicked:
                                 reel_msg = "Re-sync klik otomatis (bar sempat stuck)..."
                             elif ctrl.breaking_perfect:
                                 reel_msg = "Anti-Perfect: sengaja keluar bar sebentar..."

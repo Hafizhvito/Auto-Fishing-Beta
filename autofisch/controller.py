@@ -19,6 +19,7 @@ class ControlOutput:
     signal: float
     breaking_perfect: bool = False
     chasing_crit: bool = False
+    metronome_hit: bool = False
 
 
 class ReelController:
@@ -57,6 +58,12 @@ class ReelController:
         self._crit_chase_start_t: Optional[float] = None
         self._smooth_target_x: Optional[float] = None
 
+        # Lullaby Metronome timing latch (1 clean click per sweep pass per target box)
+        self._metro_hit_zone: Optional[int] = None
+        self._metro_tap_until: float = 0.0
+        self._metro_cooldown_until: float = 0.0
+        self._metro_outside_since: Optional[float] = None
+
     def reset(self) -> None:
         self._prev_bar = None
         self._prev_fish = None
@@ -77,10 +84,65 @@ class ReelController:
         self._pending_excl_hits = 0
         self._crit_chase_start_t = None
         self._smooth_target_x = None
+        self._metro_hit_zone = None
+        self._metro_tap_until = 0.0
+        self._metro_cooldown_until = 0.0
+        self._metro_outside_since = None
 
     def update(self, det: DetectionResult, now: float) -> ControlOutput:
         if self._reel_start_t is None:
             self._reel_start_t = now
+
+        # ------------------------------------------------------------------
+        # Metronome / Clock-Dial Mode (e.g. Lullaby rod & all Compositions):
+        # NEVER press LMB off-beat (misses subtract progress & buff time!).
+        # Only press LMB when the sweeping needle enters a target box, once
+        # per pass through each box; release after a crisp ~65ms tap (or hold
+        # slightly longer only if a narrower bar needs to slide right toward fish).
+        # ------------------------------------------------------------------
+        if det.metronome_active:
+            bar_c_m = det.bar_center if det.bar_center is not None else 0.5
+            fish_x_m = det.fish_x if det.fish_x is not None else bar_c_m
+            bar_w_m = det.bar_width if det.bar_width is not None else 0.85
+            err_m = fish_x_m - bar_c_m
+
+            hit_now = False
+            if det.metronome_in_zone and det.metronome_zone_id is not None:
+                self._metro_outside_since = None
+                if (
+                    det.metronome_zone_id != self._metro_hit_zone
+                    and now >= self._metro_cooldown_until
+                ):
+                    self._holding = True
+                    self._metro_hit_zone = det.metronome_zone_id
+                    self._metro_tap_until = now + 0.065
+                    self._metro_cooldown_until = now + 0.16
+                    hit_now = True
+            else:
+                # Debounce exit slightly (~45ms) so a 1-frame visual flash inside a wide
+                # zone (e.g. Quickening Symphony) never unlatches & double-clicks!
+                if self._metro_hit_zone is not None:
+                    if self._metro_outside_since is None:
+                        self._metro_outside_since = now
+                    elif (now - self._metro_outside_since) >= 0.045:
+                        self._metro_hit_zone = None
+                        self._metro_outside_since = None
+
+            if self._holding and now >= self._metro_tap_until:
+                # Hybrid hold: if bar is narrower (<78%) and fish is well to the right,
+                # keep holding smoothly while still inside safe gap before next beat
+                need_push_right = (bar_w_m < 0.78) and (err_m > 0.07) and (not det.metronome_in_zone)
+                if not need_push_right:
+                    self._holding = False
+
+            return ControlOutput(
+                hold_mouse=self._holding,
+                error=err_m,
+                bar_vel=0.0,
+                fish_vel=0.0,
+                signal=1.0 if self._holding else 0.0,
+                metronome_hit=hit_now,
+            )
 
         # Hold current output briefly if fish or bar momentarily dropped for 1 frame
         fish_x = det.fish_x if det.fish_x is not None else self._prev_fish

@@ -108,9 +108,13 @@ class SampleRecorder:
         self._thread = None
 
     def _expand_capture_region(self, roi_mon: Dict[str, int]) -> Dict[str, int]:
-        """Add slight vertical padding above/below track ROI to capture icons & borders."""
+        """Add vertical padding above/below track ROI to capture icons, (!) badges, or clock dials."""
         sw, sh = get_primary_screen_size()
-        pad_top = max(24, int(roi_mon["height"] * 0.90))
+        # Use taller top padding when recording Lullaby / metronome rods so the full 180-deg dial is captured
+        if "lullaby" in self._rod_name or "composition" in self._rod_name or "metronome" in self._rod_name:
+            pad_top = max(40, int(roi_mon["height"] * 3.10), int(roi_mon["width"] * 0.27))
+        else:
+            pad_top = max(24, int(roi_mon["height"] * 0.90))
         pad_bot = max(14, int(roi_mon["height"] * 0.45))
         pad_x = max(12, int(roi_mon["width"] * 0.04))
 
