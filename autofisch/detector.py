@@ -37,6 +37,147 @@ class BarDetector(ABC):
     needs_above_strip: bool = False
     above_strip_height_ratio: float = 1.08
     above_strip_width_ratio: float = 0.0
+    _in_reel: bool = False
+
+    def set_reeling(self, active: bool) -> None:
+        """Inform detector whether the state machine is actively in REELING.
+
+        While WAITING (idle), detectors keep strict width/color thresholds for 0% FP.
+        During REELING, detectors relax minimum bar width (~2.5%) so extreme shrink
+        debuffs from boss/event fish never cause a loss of focus.
+        """
+        self._in_reel = bool(active)
+
+    @staticmethod
+    def detect_anomaly_bar(
+        frame_rgb: np.ndarray,
+        last_center: Optional[float] = None,
+        last_width: Optional[float] = None,
+    ) -> Optional[Tuple[float, float]]:
+        """Fallback bar detector ONLY for active REELING when a freeze/ice/tint debuff
+        shifts the bar color outside the rod's normal palette.
+
+        Detects a solid, vertically uniform colored/bright/icy/dimmed rectangle inside
+        a dark minigame track (strictly verifying dark track flanks so post-catch empty
+        water/UI never falsely holds REELING).
+        """
+        h, w, _ = frame_rgb.shape
+        if h < 12 or w < 50:
+            return None
+
+        y1, y2 = int(h * 0.24), int(h * 0.78)
+        band = frame_rgb[y1:y2]
+        r = band[:, :, 0].astype(np.float32)
+        g = band[:, :, 1].astype(np.float32)
+        b = band[:, :, 2].astype(np.float32)
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        cmax = np.maximum(np.maximum(r, g), b)
+        cmin = np.minimum(np.minimum(r, g), b)
+        sat = cmax - cmin
+
+        col_lum = lum.mean(axis=0)
+        dark_cols = col_lum <= 48.0
+        # Genuine Fisch track has dark interior columns around the bar (unless bar ~95% wide)
+        if float(dark_cols.mean()) < 0.08:
+            return None
+        dark_lum = float(np.median(col_lum[dark_cols]))
+
+        # Frozen (icy blue/cyan), stunned (purple/red/gold), or dimmed gray bar pixels
+        # stand cleanly above the dark track background in luminance OR saturation.
+        lit_px = (lum >= max(58.0, dark_lum + 32.0)) | ((lum >= 45.0) & (sat >= 42.0))
+        col_fill = lit_px.mean(axis=0)
+        bar_cols = col_fill >= 0.56
+        bar_cols = NormalWhiteBarDetector._bridge_small_gaps(
+            bar_cols, max_gap=max(8, int(w * 0.032))
+        )
+        runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
+        if not runs:
+            return None
+
+        min_w = max(12, int(w * 0.025))
+        max_w = int(w * 0.94)
+        best_run: Optional[Tuple[int, int]] = None
+        best_score = -1.0
+        for rs, re in runs:
+            rw = re - rs + 1
+            if rw < min_w or rw > max_w:
+                continue
+            # Must be a solid horizontal rectangle, NOT thin text or floating particles
+            p70_fill = float(np.percentile(col_fill[rs : re + 1], 70))
+            if p70_fill < 0.72:
+                continue
+            # Verify genuine contrast against dark track interior
+            run_lum = float(col_lum[rs : re + 1].mean())
+            run_sat = float(sat[:, rs : re + 1].mean())
+            if (run_lum - dark_lum) < 34.0 and run_sat < 38.0:
+                continue
+            # Require at least one immediate flanking margin to be dark track (rejects bright menus/water)
+            fl = max(4, int(w * 0.04))
+            l_dark = float(dark_cols[max(0, rs - fl) : rs].mean()) if rs >= 4 else 0.0
+            r_dark = float(dark_cols[re + 1 : min(w, re + 1 + fl)].mean()) if (w - 1 - re) >= 4 else 0.0
+            if max(l_dark, r_dark) < 0.50:
+                continue
+
+            rc = 0.5 * (rs + re) / max(1.0, float(w - 1))
+            rw_n = rw / max(1.0, float(w - 1))
+            # Strongly prefer candidates near the last known bar center/width
+            prox = 1.0
+            if last_center is not None:
+                prox = max(0.25, 1.4 - abs(rc - last_center) * 2.2)
+            w_bonus = 1.0
+            if last_width is not None and last_width > 0.02:
+                w_bonus = max(0.4, 1.2 - abs(rw_n - last_width) * 1.5)
+            sc = p70_fill * prox * w_bonus * (0.5 + min(1.0, rw_n * 3.0))
+            if sc > best_score:
+                best_score = sc
+                best_run = (rs, re)
+
+        if best_run is None:
+            return None
+        bl = best_run[0] / max(1.0, float(w - 1))
+        br = best_run[1] / max(1.0, float(w - 1))
+        return (bl, br)
+
+    @staticmethod
+    def detect_anomaly_fish(
+        frame_rgb: np.ndarray,
+        last_fish_x: Optional[float] = None,
+    ) -> Optional[float]:
+        """Lightweight universal vertical fish-pill rescue during active REELING anomalies."""
+        ok, fx, _ = UniversalSkinBarDetector._detect_narrow_slate_fish(frame_rgb)
+        if ok and fx is not None:
+            return fx
+        # Also check tall crisp vertical bright-white or jet-black fish pill (spanning top & bottom!)
+        h, w, _ = frame_rgb.shape
+        if h < 12 or w < 50:
+            return None
+        r = frame_rgb[:, :, 0].astype(np.int16)
+        g = frame_rgb[:, :, 1].astype(np.int16)
+        b = frame_rgb[:, :, 2].astype(np.int16)
+        top_h = max(3, int(h * 0.20))
+        bot_h = max(3, int(h * 0.20))
+        # Coral-pink / bright-white / dark-slate vertical pill protruding across top+bottom track rims
+        cmax = np.maximum(np.maximum(r, g), b)
+        cmin = np.minimum(np.minimum(r, g), b)
+        sat = cmax - cmin
+        white_p = (r >= 242) & (g >= 242) & (b >= 242) & (sat <= 12)
+        coral_p = (r >= 205) & (g >= 100) & (g <= 200) & ((r - g) >= 34) & ((r - b) >= 40)
+        slate_p = (r >= 40) & (r <= 112) & (g >= 46) & (g <= 118) & (b >= 62) & (b <= 138) & ((b - r) >= 8)
+        for mask in (coral_p, white_p, slate_p):
+            col_top = mask[:top_h].mean(axis=0)
+            col_mid = mask[top_h : h - bot_h].mean(axis=0)
+            col_bot = mask[h - bot_h :].mean(axis=0)
+            score = np.where((col_top >= 0.45) & (col_mid >= 0.55) & (col_bot >= 0.45), col_mid + 0.5 * (col_top + col_bot), 0.0)
+            if last_fish_x is not None:
+                xs_n = np.linspace(0.0, 1.0, w, dtype=np.float32)
+                score = score * np.where(np.abs(xs_n - last_fish_x) <= 0.35, 1.25, 0.75)
+            # Reject wide bright blobs (> 3% of ROI width) — real fish pill is narrow!
+            runs = NormalWhiteBarDetector._find_contiguous_runs(score > 0.0)
+            narrow = [run for run in runs if 1 <= (run[1] - run[0] + 1) <= max(10, int(w * 0.03))]
+            if narrow:
+                best = max(narrow, key=lambda run: float(score[run[0] : run[1] + 1].max()))
+                return 0.5 * (best[0] + best[1]) / max(1.0, float(w - 1))
+        return None
 
     @abstractmethod
     def reset(self) -> None:
@@ -60,7 +201,7 @@ class NormalWhiteBarDetector(BarDetector):
     """
 
     def __init__(self) -> None:
-        self._width_samples: deque[float] = deque(maxlen=25)
+        self._width_samples: deque[float] = deque(maxlen=9)
         self._known_bar_width: Optional[float] = None
         self._last_fish_x: Optional[float] = None
         self._last_bar_center: Optional[float] = None
@@ -68,6 +209,7 @@ class NormalWhiteBarDetector(BarDetector):
         self._fish_miss_frames: int = 0
         self._pending_fish_jump: Optional[float] = None
         self._wide_spike_streak: int = 0
+        self._shrink_streak: int = 0
 
     def reset(self) -> None:
         self._width_samples.clear()
@@ -78,6 +220,7 @@ class NormalWhiteBarDetector(BarDetector):
         self._fish_miss_frames = 0
         self._pending_fish_jump = None
         self._wide_spike_streak = 0
+        self._shrink_streak = 0
 
     @staticmethod
     def _find_contiguous_runs(mask_1d: np.ndarray) -> list[Tuple[int, int]]:
@@ -381,6 +524,23 @@ class NormalWhiteBarDetector(BarDetector):
             near_left_edge = fish_x is not None and abs(fish_x - left_n) < 0.025
             near_right_edge = fish_x is not None and abs(fish_x - right_n) < 0.025
 
+            # Shrink-debuff fast adaptation: if bar suddenly shrinks <65% of old width
+            # for >=3 consecutive frames, accept the new shrunk width immediately instead
+            # of hallucinating the old pre-debuff bar width!
+            if (
+                fish_detected
+                and self._known_bar_width is not None
+                and width_n < self._known_bar_width * 0.65
+            ):
+                self._shrink_streak += 1
+                if self._shrink_streak >= 3:
+                    self._width_samples.clear()
+                    self._width_samples.append(width_n)
+                    self._known_bar_width = width_n
+                    self._shrink_streak = 0
+            else:
+                self._shrink_streak = 0
+
             if fish_detected and not (near_left_edge or near_right_edge):
                 self._width_samples.append(width_n)
                 if len(self._width_samples) >= 3:
@@ -459,6 +619,10 @@ class UniversalSkinBarDetector(BarDetector):
         self._width_drift_streak: int = 0
         self._fish_miss_streak: int = 0
         self._pending_fish_jump: Optional[float] = None
+
+    def set_reeling(self, active: bool) -> None:
+        self._in_reel = bool(active)
+        self._normal.set_reeling(active)
 
     def reset(self) -> None:
         self._normal.reset()
@@ -623,7 +787,7 @@ class UniversalSkinBarDetector(BarDetector):
             bar_cols, max_gap=max(6, int(w * 0.09))
         )
         runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
-        min_w = max(8, int(w * 0.05))
+        min_w = max(8, int(w * (0.025 if self._in_reel else 0.05)))
         max_w = int(w * 0.94)
         valid_runs = [run for run in runs if min_w <= (run[1] - run[0] + 1) <= max_w]
 
@@ -1062,7 +1226,8 @@ class AstraeusSerenadeDetector(BarDetector):
         if len(y_xs) > 0 and len(v_xs) > 0:
             bl_px = int(y_xs[0])
             br_px = int(v_xs[-1])
-            if br_px > bl_px + int(w * 0.10):
+            min_span = int(w * (0.025 if self._in_reel else 0.10))
+            if br_px > bl_px + min_span:
                 bar_left = bl_px / max(1.0, float(w - 1))
                 bar_right = br_px / max(1.0, float(w - 1))
                 bar_width = bar_right - bar_left
@@ -1211,7 +1376,8 @@ class HalibutHarpoonDetector(BarDetector):
             bar_cols, max_gap=max(6, int(w * 0.06))
         )
         runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
-        valid_runs = [run for run in runs if (run[1] - run[0] + 1) >= max(10, int(w * 0.05))]
+        min_w_hal = max(10, int(w * (0.025 if self._in_reel else 0.05)))
+        valid_runs = [run for run in runs if (run[1] - run[0] + 1) >= min_w_hal]
         if not valid_runs:
             return DetectionResult()
 
@@ -1432,6 +1598,10 @@ class OlympianGodbreakerDetector(BarDetector):
         self._fish_miss_streak: int = 0
         self._last_skin: Optional[str] = None
 
+    def set_reeling(self, active: bool) -> None:
+        self._in_reel = bool(active)
+        self._normal.set_reeling(active)
+
     def reset(self) -> None:
         self._normal.reset()
         self._last_fish_x = None
@@ -1498,7 +1668,8 @@ class OlympianGodbreakerDetector(BarDetector):
             bar_cols, max_gap=max(10, int(w * 0.115))
         )
         runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
-        valid_runs = [run for run in runs if int(w * 0.08) <= (run[1] - run[0] + 1) <= int(w * 0.90)]
+        min_w_oly = max(12, int(w * (0.025 if self._in_reel else 0.08)))
+        valid_runs = [run for run in runs if min_w_oly <= (run[1] - run[0] + 1) <= int(w * 0.90)]
         if not valid_runs:
             self._fish_miss_streak += 1
             return DetectionResult()
@@ -1664,7 +1835,7 @@ class MasterlineDetector(BarDetector):
             & ((ug - ub) >= 80)
         )
 
-        if float(top_gold.mean()) >= 0.08:
+        if float(top_gold.mean()) >= (0.02 if self._in_reel else 0.08):
             f_ok, fx, f_conf = UniversalSkinBarDetector._detect_narrow_slate_fish(frame_rgb)
             if f_ok and fx is not None:
                 bar_cols = top_gold.mean(axis=0) >= 0.24
@@ -1672,8 +1843,9 @@ class MasterlineDetector(BarDetector):
                     bar_cols, max_gap=max(10, int(w * 0.085))
                 )
                 runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
+                min_w_ml = max(12, int(w * (0.025 if self._in_reel else 0.10)))
                 valid_runs = [
-                    run for run in runs if int(w * 0.10) <= (run[1] - run[0] + 1) <= int(w * 0.92)
+                    run for run in runs if min_w_ml <= (run[1] - run[0] + 1) <= int(w * 0.92)
                 ]
                 if valid_runs:
                     best = max(valid_runs, key=lambda run: run[1] - run[0])
@@ -1726,7 +1898,8 @@ class MasterlineDetector(BarDetector):
             bar_cols, max_gap=max(10, int(w * 0.08))
         )
         runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
-        valid_runs = [run for run in runs if int(w * 0.10) <= (run[1] - run[0] + 1) <= int(w * 0.90)]
+        min_w_md = max(12, int(w * (0.025 if self._in_reel else 0.10)))
+        valid_runs = [run for run in runs if min_w_md <= (run[1] - run[0] + 1) <= int(w * 0.90)]
         if not valid_runs:
             self._fish_miss_streak += 1
             return DetectionResult()
@@ -1918,7 +2091,7 @@ class BladeOfGlorpDetector(BarDetector):
         bridged = NormalWhiteBarDetector._bridge_small_gaps(bar_col_mask, gap_bridge)
         runs = NormalWhiteBarDetector._find_contiguous_runs(bridged)
 
-        min_w_px = max(36, int(w * 0.07))
+        min_w_px = max(14, int(w * 0.025)) if self._in_reel else max(36, int(w * 0.07))
         max_w_px = int(w * 0.88)
         best_run: Optional[Tuple[int, int]] = None
         best_score = -1.0
@@ -1926,12 +2099,13 @@ class BladeOfGlorpDetector(BarDetector):
             rw = re - rs + 1
             if rw < min_w_px or rw > max_w_px:
                 continue
-            # Solid rectangular bar has very high vertical fill across its width
+            # Solid rectangular bar has very high vertical fill across its width;
+            # during REELING shrink debuffs, a 7-10px fish pill covers more of the bar.
             fill = float(np.percentile(col_lime[rs : re + 1], 70))
-            if fill < 0.72:
+            if fill < (0.58 if self._in_reel else 0.72):
                 continue
             mean_fill = float(col_lime[rs : re + 1].mean())
-            if mean_fill < 0.62:
+            if mean_fill < (0.40 if self._in_reel else 0.62):
                 continue
             sc = rw * mean_fill
             if sc > best_score:
@@ -2278,12 +2452,12 @@ class LullabyDetector(BarDetector):
             bar_cols, max_gap=max(16, int(w * 0.085))
         )
         runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
-        min_w_px = max(36, int(w * 0.08))
+        min_w_px = max(14, int(w * 0.025)) if self._in_reel else max(36, int(w * 0.08))
         valid_runs = [
             run
             for run in runs
             if (run[1] - run[0] + 1) >= min_w_px
-            and float(np.percentile(col_peach[run[0] : run[1] + 1], 70)) >= 0.70
+            and float(np.percentile(col_peach[run[0] : run[1] + 1], 70)) >= (0.58 if self._in_reel else 0.70)
         ]
         if not valid_runs:
             return DetectionResult()

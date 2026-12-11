@@ -330,6 +330,9 @@ class FishingBot:
         stuck_since_t: float = 0.0
         stuck_start_bar: Optional[float] = None
         last_reclick_t: float = 0.0
+        last_good_bar_c: Optional[float] = None
+        last_good_bar_w: Optional[float] = None
+        last_good_fish_x: Optional[float] = None
 
         begin_high_res_timer()
         try:
@@ -343,6 +346,7 @@ class FishingBot:
                     if cur_det is not detector:
                         detector = cur_det
                         detector.reset()
+                        detector.set_reeling(state == BotState.REELING)
                         self._controller.reset()
 
                     roi_mon, roblox_rect = self.resolve_roi()
@@ -495,9 +499,13 @@ class FishingBot:
                                 mouse_up()
                                 self._mouse_is_down = False
                                 detector.reset()
+                                detector.set_reeling(True)
                                 self._controller.reset()
                                 stuck_hold_val = None
                                 stuck_start_bar = None
+                                last_good_bar_c = det.bar_center
+                                last_good_bar_w = det.bar_width
+                                last_good_fish_x = det.fish_x
                                 state = BotState.REELING
                                 now_enter = time.perf_counter()
                                 state_entered = now_enter
@@ -558,20 +566,61 @@ class FishingBot:
                         )
 
                     elif state == BotState.REELING:
+                        # Anomaly rescue (ONLY while actively REELING): if a boss/event
+                        # freeze, ice-tint, or color-shift breaks the rod's normal bar
+                        # palette, rescue tracking via universal contrast-bar + fish-pill
+                        # fallback so focus NEVER drops mid-catch!
+                        anomaly_rescued = False
+                        if not det.bar_detected and not det.metronome_active:
+                            af = (
+                                det.fish_x
+                                if det.fish_detected
+                                else detector.detect_anomaly_fish(frame_rgb, last_good_fish_x)
+                            )
+                            if af is not None and not det.fish_detected:
+                                det.fish_x = af
+                                det.fish_detected = True
+                                det.fish_confidence = 0.40
+                            # Only rescue anomaly bar if fish is visible or recently seen (<0.55s)
+                            # so genuine post-catch empty water NEVER holds REELING open!
+                            if det.fish_detected or (now - last_seen_fish) < 0.55:
+                                ab = detector.detect_anomaly_bar(
+                                    frame_rgb, last_good_bar_c, last_good_bar_w
+                                )
+                                if ab is not None:
+                                    det.bar_left = ab[0]
+                                    det.bar_right = ab[1]
+                                    det.bar_width = max(0.025, ab[1] - ab[0])
+                                    det.bar_center = 0.5 * (ab[0] + ab[1])
+                                    det.bar_detected = True
+                                    det.active = True
+                                    anomaly_rescued = True
+
                         if det.fish_detected:
                             last_seen_fish = now
+                            if det.fish_x is not None:
+                                last_good_fish_x = det.fish_x
                         if det.active or det.bar_detected:
                             last_seen_bar = now
+                            if det.bar_center is not None:
+                                last_good_bar_c = det.bar_center
+                            if det.bar_width is not None:
+                                last_good_bar_w = det.bar_width
 
-                        # End quickly (~0.35-0.45s) when both fish & bar disappear cleanly;
-                        # allow a short extra grace (+0.25s, min 0.60s) if bar lingers
-                        # during a mid-reel slash without adding huge post-catch stalls.
-                        both_gone = (now - last_seen_bar) >= self.config.reel_end_grace_sec
+                        # End quickly (~0.35-0.45s) when BOTH fish & bar disappear cleanly;
+                        # if fish is still actively visible while bar is momentarily frozen/
+                        # hidden by an anomaly effect, keep REELING alive up to ~1.10s!
+                        bar_gone = (now - last_seen_bar) >= self.config.reel_end_grace_sec
+                        fish_still_alive = (now - last_seen_fish) < 0.25
+                        bar_gone_hard = (now - last_seen_bar) >= max(
+                            1.10, self.config.reel_end_grace_sec + 0.65
+                        )
                         fish_gone_long = (now - last_seen_fish) >= max(
                             0.60, self.config.reel_end_grace_sec + 0.25
                         )
+                        should_end = (bar_gone and not fish_still_alive) or bar_gone_hard or fish_gone_long
 
-                        if not both_gone and not fish_gone_long:
+                        if not should_end:
                             ctrl = self._controller.update(det, now)
                             # Display confirmed/held (!) drop-zone marker only when Auto-CRIT is on
                             if self.config.halibut_auto_crit:
@@ -635,6 +684,8 @@ class FishingBot:
                                     reel_msg = f"Lullaby Metronome: {ang_txt} ({det.metronome_box_count} kotak)"
                             elif reclicked:
                                 reel_msg = "Re-sync klik otomatis (bar sempat stuck)..."
+                            elif anomaly_rescued:
+                                reel_msg = "Anti-Anomali aktif (bar freeze/berubah warna)..."
                             elif ctrl.breaking_perfect:
                                 reel_msg = "Anti-Perfect: sengaja keluar bar sebentar..."
                             elif ctrl.chasing_crit:
@@ -655,6 +706,7 @@ class FishingBot:
                         else:
                             # Minigame ended cleanly
                             self._set_mouse(False)
+                            detector.set_reeling(False)
                             with self._lock:
                                 self._telemetry.catches += 1
                                 total_catches = self._telemetry.catches

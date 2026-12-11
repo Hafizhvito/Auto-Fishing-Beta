@@ -56,6 +56,7 @@ class ReelController:
         self._pending_excl_x: Optional[float] = None
         self._pending_excl_hits: int = 0
         self._crit_chase_start_t: Optional[float] = None
+        self._crit_handoff_until: float = 0.0
         self._smooth_target_x: Optional[float] = None
 
         # Lullaby Metronome timing latch (1 clean click per sweep pass per target box)
@@ -83,6 +84,7 @@ class ReelController:
         self._pending_excl_x = None
         self._pending_excl_hits = 0
         self._crit_chase_start_t = None
+        self._crit_handoff_until = 0.0
         self._smooth_target_x = None
         self._metro_hit_zone = None
         self._metro_tap_until = 0.0
@@ -364,11 +366,13 @@ class ReelController:
             self._excl_last_seen_t = None
             self._crit_chase_start_t = None
 
-        # Smooth target transitions slightly so switching between fish and (!) glides
-        # cleanly without harsh slamming or overshooting
+        # Smooth target transitions ONLY during Halibut Auto-CRIT (!) and its brief
+        # 0.16s handoff back to fish — NEVER add smoothing lag on fast/teleporting fish!
+        if chasing_crit:
+            self._crit_handoff_until = now + 0.16
         if self._smooth_target_x is None:
             target_x = raw_target_x
-        elif chasing_crit or abs(raw_target_x - self._smooth_target_x) > 0.06:
+        elif chasing_crit or (now < self._crit_handoff_until and abs(raw_target_x - self._smooth_target_x) > 0.04):
             target_x = 0.35 * raw_target_x + 0.65 * self._smooth_target_x
         else:
             target_x = raw_target_x
