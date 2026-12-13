@@ -250,16 +250,26 @@ def ensure_roblox_cast_ready(roblox_rect: Optional[Tuple[int, int, int, int]]) -
         user32.GetWindowTextW(target, buf, length + 1)
         return buf.value.strip() == "Roblox"
 
-    # If Roblox is already focused and cursor is already sitting on Roblox, don't move it
-    if is_roblox_foreground() and _point_is_roblox(cx, cy):
+    # Check that cursor isn't hovering over Chat (left), Leaderboard (right),
+    # Topbar (top), or Hotbar/Backpack (bottom) inside Roblox — otherwise a cast
+    # click gets swallowed by Roblox HUD instead of casting the rod!
+    in_safe_center = (
+        (rx + int(rw * 0.22)) <= cx <= (rx + int(rw * 0.78))
+        and (ry + int(rh * 0.16)) <= cy <= (ry + int(rh * 0.66))
+    )
+
+    # If Roblox is already focused and cursor is already safely inside center viewport, don't move it
+    if is_roblox_foreground() and in_safe_center and _point_is_roblox(cx, cy):
         return
 
-    # Find a point on Roblox that isn't covered by the Auto-FISCH always-on-top window
+    # Find a point on Roblox center viewport not covered by Auto-FISCH always-on-top window
     candidates = [
         (rx + int(rw * 0.50), ry + int(rh * 0.36)),
-        (rx + int(rw * 0.32), ry + int(rh * 0.36)),
-        (rx + int(rw * 0.68), ry + int(rh * 0.36)),
-        (rx + int(rw * 0.50), ry + int(rh * 0.55)),
+        (rx + int(rw * 0.34), ry + int(rh * 0.36)),
+        (rx + int(rw * 0.66), ry + int(rh * 0.36)),
+        (rx + int(rw * 0.50), ry + int(rh * 0.52)),
+        (rx + int(rw * 0.34), ry + int(rh * 0.52)),
+        (rx + int(rw * 0.66), ry + int(rh * 0.52)),
     ]
     safe_x, safe_y = candidates[0]
     for px, py in candidates:
@@ -268,10 +278,11 @@ def ensure_roblox_cast_ready(roblox_rect: Optional[Tuple[int, int, int, int]]) -
             break
 
     move_cursor(safe_x, safe_y)
+    time.sleep(0.012)
     if not is_roblox_foreground():
-        time.sleep(0.03)
+        time.sleep(0.025)
         mouse_down()
-        time.sleep(0.02)
+        time.sleep(0.020)
         mouse_up()
         time.sleep(0.14)
 

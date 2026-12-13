@@ -35,6 +35,7 @@ class ReelController:
         self._prev_bar: Optional[float] = None
         self._prev_fish: Optional[float] = None
         self._prev_fresh_t: Optional[float] = None
+        self._last_fresh_fish_t: Optional[float] = None
         self._bar_vel: float = 0.0
         self._fish_vel: float = 0.0
         self._holding: bool = False
@@ -69,6 +70,7 @@ class ReelController:
         self._prev_bar = None
         self._prev_fish = None
         self._prev_fresh_t = None
+        self._last_fresh_fish_t = None
         self._bar_vel = 0.0
         self._fish_vel = 0.0
         self._holding = False
@@ -147,7 +149,11 @@ class ReelController:
             )
 
         # Hold current output briefly if fish or bar momentarily dropped for 1 frame
-        fish_x = det.fish_x if det.fish_x is not None else self._prev_fish
+        if det.fish_detected and det.fish_x is not None:
+            self._last_fresh_fish_t = now
+            fish_x = det.fish_x
+        else:
+            fish_x = self._prev_fish
         bar_c = det.bar_center if det.bar_center is not None else self._prev_bar
         bar_w = det.bar_width if det.bar_width is not None else 0.14
 
@@ -348,18 +354,24 @@ class ReelController:
             if self._active_excl_x is not None:
                 excl_x = self._active_excl_x
                 dist = abs(excl_x - fish_x)
-                if dist <= bar_w * 0.88:
-                    # Sweet spot: midpoint covers BOTH fish AND falling arrows at once!
-                    raw_target_x = 0.5 * (fish_x + excl_x)
+                half_b = bar_w * 0.5
+                # Joint coverage: whenever both fish AND (!) fit inside the bar together
+                # (<= 94% of bar width), aim squarely at their midpoint so BOTH stay inside
+                # the bar simultaneously with balanced margin on both sides!
+                if dist <= bar_w * 0.94:
+                    joint_c = 0.5 * (fish_x + excl_x)
+                    raw_target_x = max(half_b, min(1.0 - half_b, joint_c))
                     chasing_crit = True
                     self._crit_chase_start_t = None
                 else:
-                    # Far (!): bring near edge of bar onto (!) and hold until arrows land
+                    # Far (!): bring near edge of bar onto (!) (staying as close to fish
+                    # as physically possible) and hold until falling arrow lands
                     if self._crit_chase_start_t is None:
                         self._crit_chase_start_t = now
-                    if (now - self._crit_chase_start_t) <= 1.25:
+                    if (now - self._crit_chase_start_t) <= 1.15:
                         toward_fish = 1.0 if fish_x > excl_x else -1.0
-                        raw_target_x = max(0.05, min(0.95, excl_x + toward_fish * (bar_w * 0.35)))
+                        far_c = excl_x + toward_fish * (bar_w * 0.38)
+                        raw_target_x = max(half_b, min(1.0 - half_b, far_c))
                         chasing_crit = True
         else:
             self._active_excl_x = None
@@ -380,13 +392,18 @@ class ReelController:
 
         error = target_x - bar_c
 
-        # Wall / ankle snap: when target is pinned to extreme left or right,
-        # keep the bar pressed cleanly against the wall without hunting.
-        edge_margin = max(0.025, min(0.18, bar_w * self.config.edge_snap_ratio))
-        if target_x <= edge_margin:
+        # Wall / ankle snap: ONLY snap to extreme wall when we have a fresh fish
+        # reading (<0.12s old) so a momentarily occluded fish at the edge NEVER
+        # keeps the bar pinned endlessly against the left or right wall!
+        fish_is_fresh = (
+            det.fish_detected
+            or (self._last_fresh_fish_t is not None and (now - self._last_fresh_fish_t) < 0.12)
+        )
+        edge_margin = max(0.025, min(0.135, bar_w * self.config.edge_snap_ratio))
+        if fish_is_fresh and target_x <= edge_margin:
             self._holding = False
             return ControlOutput(False, error, self._bar_vel, self._fish_vel, -1.0, chasing_crit=chasing_crit)
-        if target_x >= (1.0 - edge_margin):
+        if fish_is_fresh and target_x >= (1.0 - edge_margin):
             self._holding = True
             return ControlOutput(True, error, self._bar_vel, self._fish_vel, 1.0, chasing_crit=chasing_crit)
 

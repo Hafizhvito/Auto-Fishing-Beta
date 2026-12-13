@@ -39,8 +39,8 @@ PID_PRESETS = {
 
 # (key, label): (cast_hold, recast_delay, wait_timeout, post_cast, reel_grace)
 SPEED_PRESETS = {
-    "turbo": ("Turbo (Ultra Cepat)", (0.16, 0.48, 3.5, 0.06, 0.35)),
-    "fast": ("Fast (Ngebut / Lure 100%)", (0.18, 0.55, 4.0, 0.08, 0.40)),
+    "turbo": ("Turbo (Ultra Cepat)", (0.20, 0.52, 3.8, 0.08, 0.35)),
+    "fast": ("Fast (Ngebut / Lure 100%)", (0.22, 0.58, 4.2, 0.08, 0.40)),
     "medium": ("Medium (Seimbang)", (0.45, 0.80, 6.0, 0.10, 0.45)),
     "slow": ("Slow (Santai / Anti-Lag)", (0.75, 1.25, 10.0, 0.15, 0.60)),
 }
@@ -1432,10 +1432,18 @@ class AutoFischApp:
         det = tel.detection
         if tel.state != BotState.STOPPED:
             show_bar = det.bar_detected and (det.fish_detected or tel.state == BotState.REELING)
+            excl_in_bar = (
+                det.excl_x is not None
+                and show_bar
+                and det.bar_left is not None
+                and det.bar_right is not None
+                and (det.bar_left <= det.excl_x <= det.bar_right)
+            )
             if show_bar and det.bar_left is not None and det.bar_right is not None:
                 x1 = 4 + det.bar_left * (cw - 8)
                 x2 = 4 + det.bar_right * (cw - 8)
-                c.create_rectangle(x1, 7, x2, ch - 7, fill="#f1f5f9", outline="#ffffff")
+                bar_outline = "#4ade80" if excl_in_bar else "#ffffff"
+                c.create_rectangle(x1, 7, x2, ch - 7, fill="#f1f5f9", outline=bar_outline, width=2 if excl_in_bar else 1)
 
             if det.fish_detected and det.fish_x is not None:
                 fx = 4 + det.fish_x * (cw - 8)
@@ -1443,8 +1451,11 @@ class AutoFischApp:
 
             if det.excl_x is not None:
                 ex = 4 + det.excl_x * (cw - 8)
-                c.create_oval(ex - 5, 2, ex + 5, 12, fill="#fbbf24", outline="#78350f")
-                c.create_line(ex, 12, ex, ch - 4, fill="#fbbf24", width=2)
+                badge_fill = "#22c55e" if excl_in_bar else "#fbbf24"
+                badge_out = "#052e16" if excl_in_bar else "#78350f"
+                c.create_line(ex, 13, ex, ch - 4, fill=badge_fill, width=2)
+                c.create_oval(ex - 6, 1, ex + 6, 13, fill=badge_fill, outline=badge_out, width=1.5)
+                c.create_text(ex, 7, text="!", fill="#05080f", font=("Segoe UI", 8, "bold"))
 
         # Update recorder UI status
         is_rec, r_name, r_frames, r_mb = self.recorder.get_stats()

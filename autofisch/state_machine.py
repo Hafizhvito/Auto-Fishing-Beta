@@ -29,6 +29,7 @@ from .win32_utils import (
     ensure_roblox_cast_ready,
     find_roblox_client_rect,
     get_primary_screen_size,
+    is_lmb_physically_down,
     key_tap,
     mouse_down,
     mouse_up,
@@ -173,7 +174,13 @@ class FishingBot:
         hold: bool,
         roblox_rect: Optional[Tuple[int, int, int, int]],
     ) -> None:
-        """Recover when Roblox swallowed a mouse_down/up edge or cursor left Roblox."""
+        """Recover when Roblox swallowed a mouse_down/up edge or cursor left Roblox.
+
+        CRITICAL: On Windows, sending a bare LEFTUP when the OS thinks LMB is
+        already UP is silently ignored by Roblox if Roblox missed the earlier UP
+        (causing bar to stay glued to the RIGHT wall!). Sending a tiny down->up
+        pulse forces a guaranteed fresh falling edge in Roblox!
+        """
         ensure_roblox_cast_ready(roblox_rect)
         if hold:
             mouse_up()
@@ -181,6 +188,8 @@ class FishingBot:
             mouse_down()
             self._mouse_is_down = True
         else:
+            mouse_down()
+            time.sleep(0.010)
             mouse_up()
             self._mouse_is_down = False
 
@@ -333,6 +342,8 @@ class FishingBot:
         last_good_bar_c: Optional[float] = None
         last_good_bar_w: Optional[float] = None
         last_good_fish_x: Optional[float] = None
+        first_cycle: bool = True
+        lmb_desync_frames: int = 0
 
         begin_high_res_timer()
         try:
@@ -439,25 +450,41 @@ class FishingBot:
                     # Mode 2: FULL AUTOMATION STATE MACHINE
                     # ------------------------------------------------------
                     if state == BotState.CASTING:
-                        self._safe_release_inputs()
+                        self._safe_release_inputs(force_mouse_up=True)
                         detector.reset()
+                        detector.set_reeling(False)
                         self._controller.reset()
 
-                        # If user already triggered minigame manually, jump straight to reeling
-                        if det.fish_detected and det.bar_detected:
+                        # Only allow manual mid-catch jump on the very first loop after
+                        # pressing F1 (never right after RECAST_DELAY where a fading bar
+                        # could otherwise skip casting!)
+                        if first_cycle and det.fish_detected and det.bar_detected:
+                            first_cycle = False
                             ensure_roblox_cast_ready(roblox_rect)
                             mouse_up()
                             self._mouse_is_down = False
+                            detector.set_reeling(True)
                             stuck_hold_val = None
                             stuck_start_bar = None
+                            lmb_desync_frames = 0
+                            last_good_bar_c = det.bar_center
+                            last_good_bar_w = det.bar_width
+                            last_good_fish_x = det.fish_x
                             state = BotState.REELING
                             state_entered = now
                             last_seen_bar = now
                             last_seen_fish = now
                             continue
+                        first_cycle = False
 
-                        # Make sure Roblox is focused & cursor isn't hovering over our own GUI
+                        # Make sure Roblox is focused & cursor is inside safe center viewport
+                        # (away from Chat, Leaderboard, Topbar, Hotbar, and Auto-FISCH GUI)
                         ensure_roblox_cast_ready(roblox_rect)
+                        # Guaranteed clean rising edge before every cast
+                        mouse_up()
+                        self._mouse_is_down = False
+                        if not self._sleep_interruptible(0.015, stop_ev):
+                            break
 
                         self._set_telemetry(
                             run_id=run_id,
@@ -503,6 +530,7 @@ class FishingBot:
                                 self._controller.reset()
                                 stuck_hold_val = None
                                 stuck_start_bar = None
+                                lmb_desync_frames = 0
                                 last_good_bar_c = det.bar_center
                                 last_good_bar_w = det.bar_width
                                 last_good_fish_x = det.fish_x
@@ -535,12 +563,16 @@ class FishingBot:
                                     move_and_click(rx + pos[0], ry + pos[1])
                                 last_shake_time = now
 
-                        # Timeout failsafe -> recast
+                        # Timeout failsafe -> recast (wait briefly if UI Nav just closed
+                        # so Roblox doesn't swallow the next cast click!)
                         elapsed_wait = now - state_entered
                         if elapsed_wait >= self.config.wait_timeout_sec:
-                            self._exit_ui_navigation()
+                            exited_nav = self._exit_ui_navigation()
+                            if exited_nav:
+                                if not self._sleep_interruptible(0.06, stop_ev):
+                                    break
                             state = BotState.CASTING
-                            state_entered = now
+                            state_entered = time.perf_counter()
                             self._set_telemetry(
                                 run_id=run_id,
                                 state=BotState.CASTING,
@@ -629,25 +661,43 @@ class FishingBot:
                                 det.excl_x = None
                             self._set_mouse(ctrl.hold_mouse)
 
-                            # Universal stuck-at-wall watchdog (works equally fast on wide
-                            # bars like Halibut/Glorp/Masterline AND narrow normal bars!).
-                            # Skipped in metronome mode (e.g. Lullaby) where clicks MUST only
-                            # fire on-beat inside target boxes!
+                            # OS-level button sync guard: if Windows reports physical LMB
+                            # disagrees with our desired state for >=2 frames, re-sync!
                             reclicked = False
+                            if not det.metronome_active:
+                                os_down = is_lmb_physically_down()
+                                if os_down != ctrl.hold_mouse:
+                                    lmb_desync_frames += 1
+                                    if lmb_desync_frames >= 2 and (now - last_reclick_t) >= 0.18:
+                                        self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
+                                        last_reclick_t = now
+                                        lmb_desync_frames = 0
+                                        reclicked = True
+                                else:
+                                    lmb_desync_frames = 0
+
+                            # Universal bidirectional stuck-at-wall watchdog (works on BOTH
+                            # left wall & right wall, wide bars & narrow normal bars!).
+                            # Skipped in metronome mode (Lullaby) where clicks MUST stay on-beat!
                             if (
-                                not det.metronome_active
+                                not reclicked
+                                and not det.metronome_active
                                 and det.bar_detected
                                 and det.bar_center is not None
                             ):
                                 bc = det.bar_center
                                 bw = det.bar_width if det.bar_width is not None else 0.14
-                                at_right_wall = bc >= (1.0 - bw * 0.5 - 0.035)
-                                at_left_wall = bc <= (bw * 0.5 + 0.035)
+                                at_right_wall = bc >= (1.0 - bw * 0.5 - 0.030)
+                                at_left_wall = bc <= (bw * 0.5 + 0.030)
                                 strong_intent = (
-                                    (ctrl.hold_mouse and ctrl.signal >= 0.08 and not at_right_wall)
+                                    (
+                                        ctrl.hold_mouse
+                                        and (ctrl.signal >= 0.06 or ctrl.error >= 0.045)
+                                        and not at_right_wall
+                                    )
                                     or (
                                         (not ctrl.hold_mouse)
-                                        and ctrl.signal <= -0.08
+                                        and (ctrl.signal <= -0.06 or ctrl.error <= -0.045)
                                         and not at_left_wall
                                     )
                                 )
@@ -661,14 +711,14 @@ class FishingBot:
                                     stuck_start_bar = bc
                                 else:
                                     moved_ok = (
-                                        (bc > stuck_start_bar + 0.012)
+                                        (bc > stuck_start_bar + 0.010)
                                         if ctrl.hold_mouse
-                                        else (bc < stuck_start_bar - 0.012)
+                                        else (bc < stuck_start_bar - 0.010)
                                     )
                                     if moved_ok:
                                         stuck_since_t = now
                                         stuck_start_bar = bc
-                                    elif (now - stuck_since_t) >= 0.18 and (now - last_reclick_t) >= 0.25:
+                                    elif (now - stuck_since_t) >= 0.16 and (now - last_reclick_t) >= 0.22:
                                         self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
                                         self._controller._bar_vel = 0.0
                                         stuck_since_t = now

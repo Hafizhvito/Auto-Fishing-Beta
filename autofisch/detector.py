@@ -65,7 +65,7 @@ class BarDetector(ABC):
         if h < 12 or w < 50:
             return None
 
-        y1, y2 = int(h * 0.24), int(h * 0.78)
+        y1, y2 = int(h * 0.22), int(h * 0.86)
         band = frame_rgb[y1:y2]
         r = band[:, :, 0].astype(np.float32)
         g = band[:, :, 1].astype(np.float32)
@@ -259,19 +259,34 @@ class NormalWhiteBarDetector(BarDetector):
         b = frame_rgb[:, :, 2].astype(np.int16)
 
         # ------------------------------------------------------------------
-        # 0. Track sanity check: a standard Fisch track has pure dark black
-        #    interior (RGB < 32) or pure white bar filling the middle rows.
-        #    Rejects idle stone/cave floors with white bait text ("Luminous")!
+        # 0. Track sanity check: scan wider vertical zone (18%..90%) so taller
+        #    or shifted F2 ROIs work reliably, AND include dimmed warm-gray bar
+        #    pixels so a wide bar dimming when fish exits NEVER blinds Stage B!
         # ------------------------------------------------------------------
-        my1, my2 = int(h * 0.24), int(h * 0.76)
+        my1, my2 = int(h * 0.18), int(h * 0.90)
         mr, mg, mb = r[my1:my2], g[my1:my2], b[my1:my2]
-        pure_black_mid = (mr <= 30) & (mg <= 30) & (mb <= 36)
-        pure_white_mid = (mr >= 215) & (mg >= 215) & (mb >= 215) & (
-            (np.maximum(np.maximum(mr, mg), mb) - np.minimum(np.minimum(mr, mg), mb)) <= 30
+        mcmax = np.maximum(np.maximum(mr, mg), mb)
+        mcmin = np.minimum(np.minimum(mr, mg), mb)
+        pure_black_mid = (mr <= 32) & (mg <= 32) & (mb <= 40)
+        pure_white_mid = (mr >= 210) & (mg >= 210) & (mb >= 210) & ((mcmax - mcmin) <= 34)
+        dim_bar_mid = (
+            (mr >= 36) & (mg >= 34) & (mb >= 26)
+            & (mcmax <= 212)
+            & ((mcmax - mcmin) <= 52)
         )
-        black_track_ratio = float(pure_black_mid.mean())
-        white_mid_ratio = float(pure_white_mid.mean())
-        if black_track_ratio < 0.08 or (black_track_ratio + white_mid_ratio) < 0.35:
+        # Check row-wise track coverage (a true horizontal track spans most of the
+        # width across its own rows even when extra water rows sit above/below it!)
+        row_track_lit = (pure_black_mid | pure_white_mid).mean(axis=1)
+        row_track_any = (pure_black_mid | pure_white_mid | dim_bar_mid).mean(axis=1)
+        row_black = pure_black_mid.mean(axis=1)
+        min_track_rows = max(8, int((my2 - my1) * 0.25))
+        if self._in_reel:
+            good_rows = int(((row_track_any >= 0.48) & (row_black >= 0.04)).sum())
+            has_black = float(np.percentile(row_black, 75)) >= 0.04
+        else:
+            good_rows = int(((row_track_lit >= 0.50) & (row_black >= 0.08)).sum())
+            has_black = float(np.percentile(row_black, 75)) >= 0.08
+        if (not has_black) or good_rows < min_track_rows:
             self._fish_miss_frames += 1
             self._pending_fish_jump = None
             return DetectionResult()
@@ -291,9 +306,9 @@ class NormalWhiteBarDetector(BarDetector):
         )
         fish_col_counts = fish_mask.sum(axis=0).astype(np.float32)
 
-        # Require candidate fish columns to be flanked by pure black track OR pure white bar
-        # (inside the actual track, NEVER on a blue-gray stone floor outside the track!)
-        track_or_bar_col = (pure_black_mid | pure_white_mid).mean(axis=0) >= 0.45
+        # Require candidate fish columns to be flanked by pure black track, pure white bar,
+        # OR dimmed bar inside the actual track (works even when fish is pinned at wall!)
+        track_or_bar_col = (pure_black_mid | pure_white_mid | (dim_bar_mid if self._in_reel else pure_black_mid)).mean(axis=0) >= 0.30
         flank_d = max(5, int(w * 0.012))
         padded_tb = np.pad(track_or_bar_col.astype(np.int32), (flank_d, flank_d), mode="constant")
         cs_tb = np.pad(padded_tb, (1, 0)).cumsum()
@@ -301,8 +316,8 @@ class NormalWhiteBarDetector(BarDetector):
         left_ok = (cs_tb[idx_tb] - cs_tb[idx_tb - flank_d]) >= 2
         right_ok = (cs_tb[idx_tb + flank_d + 1] - cs_tb[idx_tb + 1]) >= 2
         valid_fish_zone = left_ok | right_ok
-        # Ignore outer ~1% edge where stone floor can touch ROI border
-        edge_m = max(2, int(w * 0.008))
+        # Tiny outer margin (0.4%) so fish pinned right against left/right wall stays tracked!
+        edge_m = max(1, int(w * 0.004))
         valid_fish_zone[:edge_m] = False
         valid_fish_zone[-edge_m:] = False
         fish_col_counts = np.where(valid_fish_zone, fish_col_counts, 0.0)
@@ -421,13 +436,14 @@ class NormalWhiteBarDetector(BarDetector):
 
             col_runs = self._find_contiguous_runs(white_cols)
             min_bar_w = max(8, int(w * 0.014))
+            max_bar_w = int(w * 0.95)
             valid_runs = []
             for run in col_runs:
                 rw = run[1] - run[0] + 1
-                if rw < min_bar_w or rw >= int(w * 0.88):
+                if rw < min_bar_w or rw >= max_bar_w:
                     continue
                 # Verify solid interior fill (rejects text bridged across letters)
-                if float(np.percentile(col_ratio[run[0] : run[1] + 1], 70)) < 0.72:
+                if float(np.percentile(col_ratio[run[0] : run[1] + 1], 70)) < 0.70:
                     continue
                 valid_runs.append(run)
 
@@ -452,16 +468,16 @@ class NormalWhiteBarDetector(BarDetector):
 
                 # Require a genuine jet-black track outside the dimmed bar
                 blk_cols = (
-                    ((dr <= 30) & (dg <= 30) & (db_c <= 38)).mean(axis=0) >= 0.70
+                    ((dr <= 32) & (dg <= 32) & (db_c <= 42)).mean(axis=0) >= 0.60
                 ).sum()
-                if int(blk_cols) >= max(40, int(w * 0.10)):
-                    # Dimmed bar is smooth neutral/warm gray (brighter than black track,
+                if int(blk_cols) >= max(24, int(w * 0.05)):
+                    # Dimmed bar is translucent neutral/warm gray (brighter than black track,
                     # dimmer than full white), excluding the slate-blue fish pill outside it!
                     dim_mask = (
                         (~fish_mask[dy1 : dy2 + 1])
-                        & (dr >= 48) & (dg >= 44) & (db_c >= 34)
-                        & (dcmax <= 205)
-                        & ((dcmax - dcmin) <= 44)
+                        & (dr >= 36) & (dg >= 34) & (db_c >= 26)
+                        & (dcmax <= 215)
+                        & ((dcmax - dcmin) <= 55)
                     )
                     dim_ratio = dim_mask.mean(axis=0)
                     # Check outer rows (top 25% + bottom 25%, arrow-free) for smooth UI fill
@@ -471,17 +487,16 @@ class NormalWhiteBarDetector(BarDetector):
                         (dr[:oh] + dg[:oh] + db_c[:oh]).astype(np.float32) / 3.0
                     )
                     outer_std = outer_lum.std(axis=0)
-                    dim_cols = (dim_ratio >= 0.72) & (outer_std <= 16.0)
-                    # Dimmed bar only appears when fish is OUTSIDE -> tiny gap bridge only,
-                    # so we never merge the nearby outside fish pill into the bar edge!
-                    dim_cols = self._bridge_small_gaps(dim_cols, max_gap=3)
+                    dim_cols = (dim_ratio >= 0.58) & (outer_std <= 24.0)
+                    # Bridge tiny internal arrow/slit gap without merging outside fish pill
+                    dim_cols = self._bridge_small_gaps(dim_cols, max_gap=max(3, int(w * 0.01)))
                     d_runs = self._find_contiguous_runs(dim_cols)
                     min_bar_w = max(8, int(w * 0.014))
                     valid_dim = [
                         run
                         for run in d_runs
-                        if min_bar_w <= (run[1] - run[0] + 1) < int(w * 0.88)
-                        and float(np.percentile(dim_ratio[run[0] : run[1] + 1], 70)) >= 0.80
+                        if min_bar_w <= (run[1] - run[0] + 1) < int(w * 0.95)
+                        and float(np.percentile(dim_ratio[run[0] : run[1] + 1], 70)) >= 0.70
                     ]
                     if valid_dim:
                         best_run = max(valid_dim, key=lambda run: run[1] - run[0])
@@ -1301,6 +1316,7 @@ class HalibutHarpoonDetector(BarDetector):
     """
 
     needs_above_strip: bool = True
+    above_strip_height_ratio: float = 1.45
 
     def __init__(self) -> None:
         self._last_fish_x: Optional[float] = None
@@ -1325,78 +1341,185 @@ class HalibutHarpoonDetector(BarDetector):
         if h < 12 or w < 50:
             return DetectionResult()
 
-        my1, my2 = int(h * 0.24), int(h * 0.76)
+        # 1. Dynamically locate the horizontal Halibut track band across y=6%..94%
+        #    (resilient to tall/offset F2 ROIs, windowed/fullscreen aspect ratios,
+        #    daylight/biome translucent tint, and wide high-Control bars!).
+        sy1, sy2 = max(0, int(h * 0.06)), min(h, max(int(h * 0.06) + 8, int(h * 0.94)))
+        sr = frame_rgb[sy1:sy2, :, 0].astype(np.int16)
+        sg = frame_rgb[sy1:sy2, :, 1].astype(np.int16)
+        sb = frame_rgb[sy1:sy2, :, 2].astype(np.int16)
+
+        m_def_all = (sb >= 78) & ((sb - sr) >= 26) & ((sb - sg) >= 26) & (sr <= 168) & (sg <= 160)
+        m_puf_all = (
+            (sr >= 122)
+            & (sg >= 102)
+            & (sb >= 35)
+            & (sb <= 185)
+            & ((sr - sb) >= 36)
+            & ((sg - sb) >= 24)
+            & ((sr - sg) <= 58)
+        )
+        m_krk_all = (
+            (sr <= 95)
+            & (sg >= 18)
+            & (sg <= 165)
+            & (sb >= 16)
+            & (sb <= 155)
+            & ((sg - sr) >= 6)
+            & ((np.maximum(sg, sb) - sr) >= 10)
+        )
+
+        min_band_h = max(8, int(h * 0.18))
+        best_skin: Optional[str] = None
+        best_band: Optional[Tuple[int, int]] = None
+        best_skin_score = 0.0
+        for s_name, s_mask in (("default", m_def_all), ("pufferfish", m_puf_all), ("krakenling", m_krk_all)):
+            row_cov = s_mask.mean(axis=1)
+            r_runs = NormalWhiteBarDetector._find_contiguous_runs(row_cov >= 0.42)
+            for ry1, ry2 in r_runs:
+                rh = ry2 - ry1 + 1
+                if rh < min_band_h:
+                    continue
+                mc = float(row_cov[ry1 : ry2 + 1].mean())
+                if mc < 0.48:
+                    continue
+                sc = mc * min(float(rh), h * 0.65)
+                if sc > best_skin_score:
+                    best_skin_score = sc
+                    best_skin = s_name
+                    best_band = (sy1 + ry1, sy1 + ry2 + 1)
+
+        if best_skin is None or best_band is None:
+            return DetectionResult()
+
+        skin = best_skin
+        self._last_skin = skin
+        my1, my2 = best_band
+        # Trim 12% top/bottom border rows inside the found track band for clean interior RGB
+        bh_t = my2 - my1
+        if bh_t >= 12:
+            trim = max(1, int(bh_t * 0.12))
+            my1 += trim
+            my2 -= trim
         mr = frame_rgb[my1:my2, :, 0].astype(np.int16)
         mg = frame_rgb[my1:my2, :, 1].astype(np.int16)
         mb = frame_rgb[my1:my2, :, 2].astype(np.int16)
 
-        # 1. Auto-identify active Halibut skin (also cleanly rejects 100% of idle frames)
-        c_def = float(((mb >= 95) & ((mb - mr) >= 45) & ((mb - mg) >= 45) & (mr <= 120)).mean())
-        c_puf = float(
-            (
-                (mr >= 145)
-                & (mg >= 125)
-                & (mb >= 45)
-                & (mb <= 145)
-                & ((mr - mb) >= 65)
-                & ((mg - mb) >= 48)
-                & ((mr - mg) <= 48)
-            ).mean()
-        )
-        c_krk = float(
-            ((mr <= 55) & (mg >= 26) & (mg <= 125) & (mb >= 20) & (mb <= 108) & ((mg - mr) >= 10)).mean()
-        )
+        # 2. Extract player bar using BIOME-INVARIANT relative track-vs-bar contrast
+        #    PLUS broadened absolute skin palette fallback (handles lit, dimmed,
+        #    CRIT-flashed, shrunk, and wide bars across all 4 Halibut skins!).
+        col_r = mr.mean(axis=0).astype(np.float32)
+        col_g = mg.mean(axis=0).astype(np.float32)
+        col_b = mb.mean(axis=0).astype(np.float32)
+        col_lum = (col_r + col_g + col_b) / 3.0
 
-        best_cov = max(c_def, c_puf, c_krk)
-        if best_cov < 0.45:
-            return DetectionResult()
-
-        if c_def == best_cov:
-            skin = "default"
-            bar_m = (mr >= 65) & (mr <= 120) & (mg >= 56) & (mg <= 108) & (mb >= 138) & (mb <= 198)
-        elif c_puf == best_cov:
-            skin = "pufferfish"
-            bar_m = (mr >= 208) & (mg >= 180) & (mb >= 75) & (mb <= 145) & ((mr - mb) >= 85)
-        else:
-            skin = "krakenling"
-            bar_m = (
-                (mr <= 48)
-                & (mg >= 32)
-                & (mg <= 128)
-                & (mb >= 20)
-                & (mb <= 108)
-                & ((mg - mb) >= 1)
-                & ((mg - mr) >= 12)
+        if skin == "default":
+            skin_cols = ((col_b >= 75.0) & ((col_b - col_r) >= 24.0) & ((col_b - col_g) >= 24.0))
+            abs_bar_m = (
+                (mr >= 58) & (mr <= 168)
+                & (mg >= 48) & (mg <= 158)
+                & (mb >= 126) & (mb <= 238)
+                & ((mb - mr) >= 26)
             )
-        self._last_skin = skin
+            rel_bar_cols = np.zeros(w, dtype=bool)
+            valid_t = skin_cols & (col_lum > 30.0)
+            if int(valid_t.sum()) >= max(20, int(w * 0.15)):
+                bg_lum = float(np.percentile(col_lum[valid_t], 14))
+                bg_b = float(np.percentile(col_b[valid_t], 14))
+                bg_r = float(np.percentile(col_r[valid_t], 14))
+                rel_bar_cols = (
+                    skin_cols
+                    & ((col_lum - bg_lum) >= 16.0)
+                    & (((col_b - bg_b) >= 14.0) | ((col_r - bg_r) >= 16.0))
+                )
+        elif skin == "pufferfish":
+            skin_cols = (
+                (col_r >= 118.0) & (col_g >= 98.0) & (col_b <= 185.0) & ((col_r - col_b) >= 34.0)
+            )
+            abs_bar_m = (
+                (mr >= 196) & (mg >= 168) & (mb >= 58) & (mb <= 180) & ((mr - mb) >= 52)
+            )
+            rel_bar_cols = np.zeros(w, dtype=bool)
+            valid_t = skin_cols & (col_lum > 55.0)
+            if int(valid_t.sum()) >= max(20, int(w * 0.15)):
+                bg_r = float(np.percentile(col_r[valid_t], 14))
+                bg_g = float(np.percentile(col_g[valid_t], 14))
+                rel_bar_cols = (
+                    skin_cols
+                    & ((col_r - bg_r) >= 22.0)
+                    & ((col_g - bg_g) >= 18.0)
+                )
+        else:
+            # Krakenling & Mastery: Track is blue-teal (B > G, G-B ~ -27),
+            # Bar is sea-green (G > B, G-B ~ +7..+8) whether lit OR dimmed!
+            skin_cols = (
+                (col_r <= 95.0)
+                & (col_g >= 18.0)
+                & (col_b >= 16.0)
+                & ((np.maximum(col_g, col_b) - col_r) >= 8.0)
+            )
+            abs_bar_m = (
+                (mr <= 85)
+                & (mg >= 22)
+                & (mg <= 165)
+                & (mb >= 16)
+                & (mb <= 145)
+                & ((mg - mb) >= -2)
+                & ((mg - mr) >= 10)
+            )
+            rel_bar_cols = np.zeros(w, dtype=bool)
+            valid_t = skin_cols & (col_lum > 18.0)
+            if int(valid_t.sum()) >= max(20, int(w * 0.15)):
+                gb_diff = col_g - col_b
+                bg_gb = float(np.percentile(gb_diff[valid_t], 14))
+                rel_bar_cols = (
+                    skin_cols
+                    & ((gb_diff - bg_gb) >= 14.0)
+                    & ((col_g - col_r) >= 7.0)
+                )
 
-        # 2. Extract player bar (bridge narrow black harpoon arrow & <- -> gaps)
-        bar_cols = bar_m.mean(axis=0) >= 0.32
-        bar_cols = NormalWhiteBarDetector._bridge_small_gaps(
-            bar_cols, max_gap=max(6, int(w * 0.06))
-        )
-        runs = NormalWhiteBarDetector._find_contiguous_runs(bar_cols)
+        # Prefer relative track-contrast mask when it finds a clean bar; fall back to
+        # broadened absolute mask (e.g. if bar is >86% wide so 14th percentile is inside bar!)
         min_w_hal = max(10, int(w * (0.025 if self._in_reel else 0.05)))
-        valid_runs = [run for run in runs if (run[1] - run[0] + 1) >= min_w_hal]
-        if not valid_runs:
+        max_w_hal = int(w * 0.94)
+
+        def _pick_bar_run(col_mask: np.ndarray) -> Optional[Tuple[int, int]]:
+            bridged = NormalWhiteBarDetector._bridge_small_gaps(
+                col_mask, max_gap=max(6, int(w * 0.06))
+            )
+            c_runs = NormalWhiteBarDetector._find_contiguous_runs(bridged)
+            v_runs = [r for r in c_runs if min_w_hal <= (r[1] - r[0] + 1) <= max_w_hal]
+            if not v_runs:
+                return None
+            if self._last_bar_center is not None and len(v_runs) > 1:
+                return max(
+                    v_runs,
+                    key=lambda r: (r[1] - r[0] + 1)
+                    * max(0.35, 1.3 - abs((0.5 * (r[0] + r[1]) / max(1.0, float(w - 1))) - self._last_bar_center)),
+                )
+            return max(v_runs, key=lambda r: r[1] - r[0])
+
+        best_run = _pick_bar_run(rel_bar_cols)
+        if best_run is None:
+            best_run = _pick_bar_run(abs_bar_m.mean(axis=0) >= 0.30)
+        if best_run is None:
             return DetectionResult()
 
-        best_run = max(valid_runs, key=lambda run: run[1] - run[0])
         bar_left = best_run[0] / max(1.0, float(w - 1))
         bar_right = best_run[1] / max(1.0, float(w - 1))
         bar_width = bar_right - bar_left
         bar_center = 0.5 * (bar_left + bar_right)
 
-        # 3. Extract sharp black vertical harpoon fish indicator (common to all 3 skins!)
+        # 3. Extract sharp black vertical harpoon fish indicator (common to all 4 skins!)
         fy1, fy2 = int(h * 0.06), int(h * 0.94)
         fr = frame_rgb[fy1:fy2, :, 0].astype(np.int16)
         fg = frame_rgb[fy1:fy2, :, 1].astype(np.int16)
         fb = frame_rgb[fy1:fy2, :, 2].astype(np.int16)
 
         if skin == "krakenling":
-            fish_m = (fr <= 38) & (fg <= 38) & (fb <= 38) & ((fg - fr) <= 8)
+            fish_m = (fr <= 42) & (fg <= 42) & (fb <= 42) & ((fg - fr) <= 10)
         else:
-            fish_m = (fr <= 52) & (fg <= 48) & (fb <= 52)
+            fish_m = (fr <= 56) & (fg <= 52) & (fb <= 56)
 
         fh = fish_m.shape[0]
         col_cnt = fish_m.sum(axis=0).astype(np.float32)
@@ -1408,9 +1531,19 @@ class HalibutHarpoonDetector(BarDetector):
             sm = 0.25 * np.roll(score, 1) + 0.50 * score + 0.25 * np.roll(score, -1)
         else:
             sm = score
-        margin = max(4, int(w * 0.03))
-        sm[:margin] = 0.0
-        sm[-margin:] = 0.0
+        # Restrict fish search strictly INSIDE the detected horizontal Halibut track
+        # bounds so dark cave/water outside the track edges can NEVER spoof the black
+        # harpoon fish pill, while still tracking fish pinned 1px from either wall!
+        track_xs = np.where(skin_cols)[0]
+        if len(track_xs) >= max(20, int(w * 0.30)):
+            tx_l = max(1, int(track_xs[0]))
+            tx_r = min(w - 1, int(track_xs[-1]))
+            sm[:tx_l] = 0.0
+            sm[tx_r + 1 :] = 0.0
+        else:
+            margin = max(4, int(w * 0.025))
+            sm[:margin] = 0.0
+            sm[-margin:] = 0.0
 
         # Continuity prior around _last_fish_x prevents falling dark harpoon arrows
         # during CRIT! from stealing fish lock for 1-2 frames!
@@ -1473,15 +1606,18 @@ class HalibutHarpoonDetector(BarDetector):
         self._last_bar_center = bar_center
         self._fish_miss_streak = 0
 
-        # 4. Strict skin-matched (!) exclamation badge detection directly above the track:
-        #    Must be a COMPACT ISOLATED circle (flanking left/right regions NOT filled
-        #    with the same color -> rejects giant blue auras & yellow flashes!),
-        #    symmetric left & right colored halves, AND bold black '!' in center.
+        # 4. Multi-scale skin-matched (!) exclamation badge detection above track:
+        #    Calibrated directly on all 3 real Halibut variants:
+        #      - Default Blue: royal blue circle (~4% W, RGB ~50,79,223)
+        #      - Pufferfish: olive-bronze to gold circle (~5.6% W, RGB ~121,107,54 .. 228,199,100)
+        #      - Krakenling & Mastery: emerald-teal circle (~6.0% W, RGB ~25..73,93..105,75..90)
+        #    Uses connected run width (2.5%..8.2% W) instead of a single fixed window so
+        #    BOTH compact 32px badges AND large 48-55px badges pass flank isolation cleanly!
         excl_x: Optional[float] = None
         if above_strip_rgb is not None and above_strip_rgb.shape[0] >= 12 and above_strip_rgb.shape[1] == w:
             ah, aw, _ = above_strip_rgb.shape
-            ay1 = max(0, ah - max(36, int(h * 0.72)))
-            ay2 = max(ay1 + 8, ah - 3)
+            ay1 = max(0, ah - max(64, int(h * 1.32)))
+            ay2 = max(ay1 + 8, ah - 1)
             band = above_strip_rgb[ay1:ay2, :, :]
             bh_s = band.shape[0]
             ar = band[:, :, 0].astype(np.int16)
@@ -1489,80 +1625,110 @@ class HalibutHarpoonDetector(BarDetector):
             ab = band[:, :, 2].astype(np.int16)
 
             if skin == "default":
-                bm = (ab >= 115) & (ar <= 75) & (ag <= 82) & ((ab - ar) >= 60) & ((ab - ag) >= 52)
-            elif skin == "pufferfish":
                 bm = (
-                    (ar >= 190)
-                    & (ag >= 165)
-                    & (ab <= 132)
-                    & ((ar - ab) >= 75)
-                    & ((ag - ab) >= 55)
-                    & ((ar - ag) <= 42)
+                    (ab >= 115)
+                    & (ar <= 105)
+                    & (ag <= 125)
+                    & ((ab - ar) >= 55)
+                    & ((ab - ag) >= 45)
+                )
+            elif skin == "pufferfish":
+                # Covers BOTH muted olive-bronze (~121,107,54) AND bright gold flash (~228,199,100)
+                bm = (
+                    (ar >= 85)
+                    & (ag >= 75)
+                    & (ab >= 28)
+                    & (ab <= 145)
+                    & ((ar - ab) >= 34)
+                    & ((ag - ab) >= 24)
+                    & ((ar - ag) <= 44)
+                    & ((ag - ar) <= 18)
                 )
             else:
-                bm = (ag >= 65) & (ag <= 132) & (ar <= 58) & ((ag - ar) >= 28) & ((ag - ab) >= 6)
+                # Krakenling & Mastery emerald-teal circle (~25..75, 85..135, 65..105)
+                bm = (
+                    (ag >= 58)
+                    & (ag <= 165)
+                    & (ar <= 82)
+                    & ((ag - ar) >= 22)
+                    & ((ag - ab) >= 4)
+                )
 
-            col_b = bm.sum(axis=0).astype(np.int32)
             # Exclude the fish icon sitting directly above fish_x
             fx_px = int(round(fish_x * (aw - 1)))
-            ex_r = max(14, int(aw * 0.055))
-            col_b[max(0, fx_px - ex_r) : min(aw, fx_px + ex_r + 1)] = 0
+            ex_r = max(14, int(aw * 0.042))
+            bm_clean = bm.copy()
+            bm_clean[:, max(0, fx_px - ex_r) : min(aw, fx_px + ex_r + 1)] = False
 
-            win = max(10, int(aw * 0.036))
-            flank = max(6, int(win * 0.45))
-            if win + 2 * flank < aw:
-                cs = np.pad(col_b, (1, 0)).cumsum()
-                sums = cs[win:] - cs[:-win]
-                min_px = max(85, int(bh_s * win * 0.18))
+            col_b = bm_clean.sum(axis=0).astype(np.int32)
+            # Bridge the 4-8px black vertical '!' stroke cutting through the center of the circle!
+            col_active = col_b >= max(5, int(bh_s * 0.10))
+            col_bridged = NormalWhiteBarDetector._bridge_small_gaps(
+                col_active, max_gap=max(6, int(aw * 0.015))
+            )
+            c_runs = NormalWhiteBarDetector._find_contiguous_runs(col_bridged)
 
-                # Check top 3 candidate windows (in case #1 is a wide background aura!)
-                cand_sums = sums.copy()
-                for _ in range(3):
-                    bi = int(np.argmax(cand_sums))
-                    bval = int(cand_sums[bi])
-                    if bval < min_px:
-                        break
-                    cand_sums[max(0, bi - win) : min(len(cand_sums), bi + win)] = 0
+            min_bw = max(14, int(aw * 0.024))
+            max_bw = max(48, int(aw * 0.082))
+            flank = max(6, int(aw * 0.018))
+            best_score = 0.0
 
-                    # Isolation check: real (!) badge is a compact ~28px circle, so
-                    # flanking columns just outside it must NOT be flooded with badge color!
-                    l_start = max(0, bi - flank - 3)
-                    l_end = max(0, bi - 3)
-                    r_start = min(aw, bi + win + 3)
-                    r_end = min(aw, bi + win + flank + 3)
-                    l_dens = (
-                        float(col_b[l_start:l_end].sum()) / max(1, (l_end - l_start) * bh_s)
-                        if l_end > l_start
-                        else 0.0
-                    )
-                    r_dens = (
-                        float(col_b[r_start:r_end].sum()) / max(1, (r_end - r_start) * bh_s)
-                        if r_end > r_start
-                        else 0.0
-                    )
-                    c_dens = float(bval) / max(1, win * bh_s)
-                    if l_dens > c_dens * 0.45 or r_dens > c_dens * 0.45:
-                        continue
+            for rs, re in c_runs:
+                rw = re - rs + 1
+                if rw < min_bw or rw > max_bw:
+                    continue
+                bval = int(col_b[rs : re + 1].sum())
+                # Require solid circular badge area
+                min_px = max(110, int(rw * rw * 0.28))
+                if bval < min_px:
+                    continue
 
-                    # Symmetry check: both left half and right half of the circle must have badge color
-                    half_w = win // 2
-                    left_half = int(col_b[bi : bi + half_w].sum())
-                    right_half = int(col_b[bi + half_w : bi + win].sum())
-                    if left_half < bval * 0.28 or right_half < bval * 0.28:
-                        continue
+                # Isolation check strictly OUTSIDE the circle's actual edges [rs..re]:
+                # rejects wide background water/lava/yellow glow streaks cleanly!
+                l0, l1 = max(0, rs - flank - 4), max(0, rs - 4)
+                r0, r1 = min(aw, re + 5), min(aw, re + 5 + flank)
+                c_dens = float(bval) / max(1, rw * bh_s)
+                l_dens = float(col_b[l0:l1].sum()) / max(1, (l1 - l0) * bh_s) if l1 > l0 else 0.0
+                r_dens = float(col_b[r0:r1].sum()) / max(1, (r1 - r0) * bh_s) if r1 > r0 else 0.0
+                if l_dens > c_dens * 0.42 or r_dens > c_dens * 0.42:
+                    continue
 
-                    # Exclamation '!' check: bold dark vertical stroke in center + darker than badge
-                    patch = band[:, bi : bi + win]
-                    plum = (
-                        0.299 * patch[:, :, 0].astype(np.float32)
-                        + 0.587 * patch[:, :, 1].astype(np.float32)
-                        + 0.114 * patch[:, :, 2].astype(np.float32)
-                    )
-                    mid_s = plum[:, win // 4 : (3 * win) // 4]
-                    dark_rows = (mid_s < 58.0).any(axis=1)
-                    if int((mid_s < 58.0).sum()) >= max(16, int(bh_s * 0.42)) and int(dark_rows.sum()) >= max(8, int(bh_s * 0.34)):
-                        excl_x = (bi + win * 0.5) / max(1.0, float(aw - 1))
-                        break
+                # Symmetry check: both left & right halves of the circle must hold badge color
+                mid_x = rs + rw // 2
+                left_h = int(col_b[rs:mid_x].sum())
+                right_h = int(col_b[mid_x : re + 1].sum())
+                if left_h < bval * 0.25 or right_h < bval * 0.25:
+                    continue
+
+                # Find vertical bounding box of the badge so '!' check scales to exact circle height!
+                sub_bm = bm_clean[:, rs : re + 1]
+                row_hits = np.where(sub_bm.any(axis=1))[0]
+                if len(row_hits) < max(12, int(rw * 0.45)):
+                    continue
+                by0, by1 = int(row_hits[0]), int(row_hits[-1])
+                circle_h = by1 - by0 + 1
+                # Aspect ratio sanity: circular badge has height roughly matching width (0.55..1.55)
+                aspect = circle_h / max(1.0, float(rw))
+                if aspect < 0.55 or aspect > 1.55:
+                    continue
+
+                # Bold black '!' verification right in center 45% of the circle!
+                patch = band[by0 : by1 + 1, rs : re + 1]
+                plum = (
+                    0.299 * patch[:, :, 0].astype(np.float32)
+                    + 0.587 * patch[:, :, 1].astype(np.float32)
+                    + 0.114 * patch[:, :, 2].astype(np.float32)
+                )
+                mid_s = plum[:, rw // 4 : max(rw // 4 + 2, (3 * rw) // 4)]
+                dark_mask = mid_s < 58.0
+                dark_rows = int(dark_mask.any(axis=1).sum())
+                dark_px = int(dark_mask.sum())
+                if dark_rows >= max(8, int(circle_h * 0.36)) and dark_px >= max(16, int(circle_h * 0.55)):
+                    # Prefer strongest, cleanest circular badge
+                    sc = float(bval) * (1.0 - abs(1.0 - aspect) * 0.4)
+                    if sc > best_score:
+                        best_score = sc
+                        excl_x = (0.5 * (rs + re)) / max(1.0, float(aw - 1))
 
         return DetectionResult(
             active=True,
