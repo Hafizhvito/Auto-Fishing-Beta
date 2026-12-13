@@ -1369,32 +1369,50 @@ class HalibutHarpoonDetector(BarDetector):
             & ((np.maximum(sg, sb) - sr) >= 10)
         )
 
-        min_band_h = max(8, int(h * 0.18))
+        min_band_h = max(6, min(14, int(h * 0.12)))
+        max_band_h = max(32, int(h * 0.78))
+        dark_px_full = (
+            (frame_rgb[:, :, 0] <= 55)
+            & (frame_rgb[:, :, 1] <= 55)
+            & (frame_rgb[:, :, 2] <= 62)
+        )
         best_skin: Optional[str] = None
         best_band: Optional[Tuple[int, int]] = None
         best_skin_score = 0.0
         for s_name, s_mask in (("default", m_def_all), ("pufferfish", m_puf_all), ("krakenling", m_krk_all)):
             row_cov = s_mask.mean(axis=1)
-            r_runs = NormalWhiteBarDetector._find_contiguous_runs(row_cov >= 0.42)
+            r_runs = NormalWhiteBarDetector._find_contiguous_runs(row_cov >= 0.36)
             for ry1, ry2 in r_runs:
                 rh = ry2 - ry1 + 1
-                if rh < min_band_h:
+                if rh < min_band_h or rh > max_band_h:
                     continue
                 mc = float(row_cov[ry1 : ry2 + 1].mean())
-                if mc < 0.48:
+                if mc < 0.42:
                     continue
-                sc = mc * min(float(rh), h * 0.65)
+                abs_y1, abs_y2 = sy1 + ry1, sy1 + ry2 + 1
+                # Genuine Halibut track (all 4 skins!) is framed top & bottom by crisp
+                # dark/black horizontal borders — distinguishes real track from yellow sand,
+                # blue sky, or green grass inside a loose/tall F2 ROI!
+                top_rim = dark_px_full[max(0, abs_y1 - 6) : min(h, abs_y1 + 2)]
+                bot_rim = dark_px_full[max(0, abs_y2 - 2) : min(h, abs_y2 + 6)]
+                top_b = float(top_rim.any(axis=0).mean()) if top_rim.size else 0.0
+                bot_b = float(bot_rim.any(axis=0).mean()) if bot_rim.size else 0.0
+                border_mult = 2.2 if (top_b >= 0.40 and bot_b >= 0.40) else (1.4 if max(top_b, bot_b) >= 0.40 else 0.65)
+                # Favor high horizontal purity (mc^2) & realistic track height over tall noisy background!
+                sc = (mc * mc) * min(float(rh), 36.0) * border_mult
                 if sc > best_skin_score:
                     best_skin_score = sc
                     best_skin = s_name
-                    best_band = (sy1 + ry1, sy1 + ry2 + 1)
+                    best_band = (abs_y1, abs_y2)
 
         if best_skin is None or best_band is None:
             return DetectionResult()
 
         skin = best_skin
         self._last_skin = skin
-        my1, my2 = best_band
+        band_y1, band_y2 = best_band
+        track_h = max(8, band_y2 - band_y1)
+        my1, my2 = band_y1, band_y2
         # Trim 12% top/bottom border rows inside the found track band for clean interior RGB
         bh_t = my2 - my1
         if bh_t >= 12:
@@ -1510,8 +1528,12 @@ class HalibutHarpoonDetector(BarDetector):
         bar_width = bar_right - bar_left
         bar_center = 0.5 * (bar_left + bar_right)
 
-        # 3. Extract sharp black vertical harpoon fish indicator (common to all 4 skins!)
-        fy1, fy2 = int(h * 0.06), int(h * 0.94)
+        # 3. Extract sharp black vertical harpoon fish indicator anchored to the
+        #    discovered Halibut track band (works identically on 1366x768, 16:10,
+        #    1080p, AND tall/loose F2 ROIs!)
+        pad_f = max(4, int(track_h * 0.55))
+        fy1 = max(0, band_y1 - pad_f)
+        fy2 = min(h, band_y2 + pad_f)
         fr = frame_rgb[fy1:fy2, :, 0].astype(np.int16)
         fg = frame_rgb[fy1:fy2, :, 1].astype(np.int16)
         fb = frame_rgb[fy1:fy2, :, 2].astype(np.int16)
@@ -1549,11 +1571,11 @@ class HalibutHarpoonDetector(BarDetector):
         # during CRIT! from stealing fish lock for 1-2 frames!
         if self._last_fish_x is not None and self._fish_miss_streak < 6:
             xs_n = np.linspace(0.0, 1.0, w, dtype=np.float32)
-            bonus = (fh * 0.35) * np.exp(-0.5 * ((xs_n - self._last_fish_x) / 0.12) ** 2)
-            sm = np.where(col_cnt >= max(6.0, fh * 0.28), sm + bonus, sm)
+            bonus = (track_h * 0.60) * np.exp(-0.5 * ((xs_n - self._last_fish_x) / 0.12) ** 2)
+            sm = np.where(col_cnt >= max(6.0, track_h * 0.45), sm + bonus, sm)
 
         px = int(np.argmax(sm))
-        if float(col_cnt[px]) < max(8.0, fh * 0.38):
+        if float(col_cnt[px]) < max(7.0, track_h * 0.55):
             self._fish_miss_streak += 1
             return DetectionResult(
                 active=False,
@@ -1607,18 +1629,25 @@ class HalibutHarpoonDetector(BarDetector):
         self._fish_miss_streak = 0
 
         # 4. Multi-scale skin-matched (!) exclamation badge detection above track:
-        #    Calibrated directly on all 3 real Halibut variants:
-        #      - Default Blue: royal blue circle (~4% W, RGB ~50,79,223)
-        #      - Pufferfish: olive-bronze to gold circle (~5.6% W, RGB ~121,107,54 .. 228,199,100)
-        #      - Krakenling & Mastery: emerald-teal circle (~6.0% W, RGB ~25..73,93..105,75..90)
-        #    Uses connected run width (2.5%..8.2% W) instead of a single fixed window so
-        #    BOTH compact 32px badges AND large 48-55px badges pass flank isolation cleanly!
+        #    Stitches above_strip_rgb + frame_rgb[:band_y1] so even if a user draws a
+        #    loose/tall F2 box that already includes the (!) area inside the ROI,
+        #    (!) is STILL reliably detected on 1366x768, 16:10, and 1080p!
         excl_x: Optional[float] = None
-        if above_strip_rgb is not None and above_strip_rgb.shape[0] >= 12 and above_strip_rgb.shape[1] == w:
-            ah, aw, _ = above_strip_rgb.shape
-            ay1 = max(0, ah - max(64, int(h * 1.32)))
+        top_cut = max(0, band_y1 - 6)
+        top_inside = frame_rgb[:top_cut, :, :] if top_cut >= 4 else None
+        if above_strip_rgb is not None and above_strip_rgb.shape[1] == w:
+            if top_inside is not None:
+                excl_src = np.concatenate([above_strip_rgb, top_inside], axis=0)
+            else:
+                excl_src = above_strip_rgb
+        else:
+            excl_src = top_inside
+
+        if excl_src is not None and excl_src.shape[0] >= 16 and excl_src.shape[1] == w:
+            ah, aw, _ = excl_src.shape
+            ay1 = max(0, ah - max(64, int(track_h * 3.2)))
             ay2 = max(ay1 + 8, ah - 1)
-            band = above_strip_rgb[ay1:ay2, :, :]
+            band = excl_src[ay1:ay2, :, :]
             bh_s = band.shape[0]
             ar = band[:, :, 0].astype(np.int16)
             ag = band[:, :, 1].astype(np.int16)

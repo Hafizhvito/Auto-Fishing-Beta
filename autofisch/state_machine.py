@@ -427,11 +427,15 @@ class FishingBot:
                     # Mode 1: PREVIEW ONLY (monitor detection without input)
                     # ------------------------------------------------------
                     if preview_only:
-                        msg = (
-                            "Preview: Bar terdeteksi!"
-                            if (det.fish_detected and det.bar_detected)
-                            else "Preview: Menunggu minigame muncul..."
-                        )
+                        if det.fish_detected and det.bar_detected:
+                            crit_tag = " + [CRIT !]" if det.excl_x is not None else ""
+                            msg = f"Preview: Bar & Ikan OK!{crit_tag}"
+                        elif det.bar_detected:
+                            msg = "Preview: Bar OK, cari garis ikan..."
+                        elif det.fish_detected:
+                            msg = "Preview: Ikan OK, bar belum pas (cek Profil Rod / F2)..."
+                        else:
+                            msg = "Preview: Menunggu minigame muncul..."
                         self._set_telemetry(
                             run_id=run_id,
                             state=BotState.PREVIEW,
