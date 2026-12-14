@@ -29,7 +29,6 @@ from .win32_utils import (
     ensure_roblox_cast_ready,
     find_roblox_client_rect,
     get_primary_screen_size,
-    is_lmb_physically_down,
     key_tap,
     mouse_down,
     mouse_up,
@@ -342,6 +341,9 @@ class FishingBot:
         last_good_bar_c: Optional[float] = None
         last_good_bar_w: Optional[float] = None
         last_good_fish_x: Optional[float] = None
+        last_fish_moved_t: float = 0.0
+        fish_move_anchor_x: Optional[float] = None
+        frozen_reclick_streak: int = 0
         first_cycle: bool = True
         lmb_desync_frames: int = 0
 
@@ -471,9 +473,12 @@ class FishingBot:
                             stuck_hold_val = None
                             stuck_start_bar = None
                             lmb_desync_frames = 0
+                            frozen_reclick_streak = 0
                             last_good_bar_c = det.bar_center
                             last_good_bar_w = det.bar_width
                             last_good_fish_x = det.fish_x
+                            fish_move_anchor_x = det.fish_x
+                            last_fish_moved_t = now
                             state = BotState.REELING
                             state_entered = now
                             last_seen_bar = now
@@ -535,14 +540,17 @@ class FishingBot:
                                 stuck_hold_val = None
                                 stuck_start_bar = None
                                 lmb_desync_frames = 0
+                                frozen_reclick_streak = 0
                                 last_good_bar_c = det.bar_center
                                 last_good_bar_w = det.bar_width
                                 last_good_fish_x = det.fish_x
+                                fish_move_anchor_x = det.fish_x
                                 state = BotState.REELING
                                 now_enter = time.perf_counter()
                                 state_entered = now_enter
                                 last_seen_bar = now_enter
                                 last_seen_fish = now_enter
+                                last_fish_moved_t = now_enter
                                 continue
                         else:
                             confirm_frames = 0
@@ -636,6 +644,12 @@ class FishingBot:
                             last_seen_fish = now
                             if det.fish_x is not None:
                                 last_good_fish_x = det.fish_x
+                                if det.fish_confidence >= 0.35:
+                                    if fish_move_anchor_x is None:
+                                        fish_move_anchor_x = det.fish_x
+                                    elif abs(det.fish_x - fish_move_anchor_x) >= 0.008:
+                                        fish_move_anchor_x = det.fish_x
+                                        last_fish_moved_t = now
                         if det.active or det.bar_detected:
                             last_seen_bar = now
                             if det.bar_center is not None:
@@ -644,13 +658,17 @@ class FishingBot:
                                 last_good_bar_w = det.bar_width
 
                         # End quickly (~0.35-0.45s) when BOTH fish & bar disappear cleanly;
-                        # if fish is still actively visible while bar is momentarily frozen/
-                        # hidden by an anomaly effect, keep REELING alive up to ~1.10s!
+                        # if fish is actively MOVING while a boss hides/blinks the bar, keep
+                        # REELING alive up to 4.5s (static idle BG can never fake motion!).
                         bar_gone = (now - last_seen_bar) >= self.config.reel_end_grace_sec
                         fish_still_alive = (now - last_seen_fish) < 0.25
-                        bar_gone_hard = (now - last_seen_bar) >= max(
-                            1.10, self.config.reel_end_grace_sec + 0.65
+                        fish_moving_alive = fish_still_alive and ((now - last_fish_moved_t) < 1.50)
+                        bar_gone_limit = (
+                            4.50
+                            if fish_moving_alive
+                            else max(1.10, self.config.reel_end_grace_sec + 0.65)
                         )
+                        bar_gone_hard = (now - last_seen_bar) >= bar_gone_limit
                         fish_gone_long = (now - last_seen_fish) >= max(
                             0.60, self.config.reel_end_grace_sec + 0.25
                         )
@@ -665,70 +683,87 @@ class FishingBot:
                                 det.excl_x = None
                             self._set_mouse(ctrl.hold_mouse)
 
-                            # OS-level button sync guard: if Windows reports physical LMB
-                            # disagrees with our desired state for >=2 frames, re-sync!
-                            reclicked = False
-                            if not det.metronome_active:
-                                os_down = is_lmb_physically_down()
-                                if os_down != ctrl.hold_mouse:
-                                    lmb_desync_frames += 1
-                                    if lmb_desync_frames >= 2 and (now - last_reclick_t) >= 0.18:
-                                        self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
-                                        last_reclick_t = now
-                                        lmb_desync_frames = 0
-                                        reclicked = True
-                                else:
-                                    lmb_desync_frames = 0
-
-                            # Universal bidirectional stuck-at-wall watchdog (works on BOTH
-                            # left wall & right wall, wide bars & narrow normal bars!).
+                            # Universal bidirectional stuck-at-wall / slow-bar-safe / freeze-break
+                            # watchdog (inversion-aware via ctrl.want_move_right!).
+                            # Relies on REAL camera bar motion rather than OS async key state so
+                            # swapped buttons / touchpads never cause spurious re-clicks.
                             # Skipped in metronome mode (Lullaby) where clicks MUST stay on-beat!
+                            reclicked = False
+                            freeze_breaking = False
                             if (
-                                not reclicked
-                                and not det.metronome_active
+                                not det.metronome_active
                                 and det.bar_detected
                                 and det.bar_center is not None
                             ):
                                 bc = det.bar_center
                                 bw = det.bar_width if det.bar_width is not None else 0.14
+                                want_r = ctrl.want_move_right
                                 at_right_wall = bc >= (1.0 - bw * 0.5 - 0.030)
                                 at_left_wall = bc <= (bw * 0.5 + 0.030)
                                 strong_intent = (
                                     (
-                                        ctrl.hold_mouse
+                                        want_r
                                         and (ctrl.signal >= 0.06 or ctrl.error >= 0.045)
                                         and not at_right_wall
                                     )
                                     or (
-                                        (not ctrl.hold_mouse)
+                                        (not want_r)
                                         and (ctrl.signal <= -0.06 or ctrl.error <= -0.045)
                                         and not at_left_wall
                                     )
                                 )
                                 if (
                                     not strong_intent
-                                    or stuck_hold_val != ctrl.hold_mouse
+                                    or stuck_hold_val != want_r
                                     or stuck_start_bar is None
                                 ):
-                                    stuck_hold_val = ctrl.hold_mouse
+                                    stuck_hold_val = want_r
                                     stuck_since_t = now
                                     stuck_start_bar = bc
+                                    if not strong_intent:
+                                        frozen_reclick_streak = 0
                                 else:
-                                    moved_ok = (
-                                        (bc > stuck_start_bar + 0.010)
-                                        if ctrl.hold_mouse
-                                        else (bc < stuck_start_bar - 0.010)
+                                    progress = (
+                                        (bc - stuck_start_bar)
+                                        if want_r
+                                        else (stuck_start_bar - bc)
                                     )
-                                    if moved_ok:
+                                    if progress >= 0.010:
                                         stuck_since_t = now
                                         stuck_start_bar = bc
-                                    elif (now - stuck_since_t) >= 0.16 and (now - last_reclick_t) >= 0.22:
-                                        self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
-                                        self._controller._bar_vel = 0.0
-                                        stuck_since_t = now
-                                        stuck_start_bar = bc
-                                        last_reclick_t = now
-                                        reclicked = True
+                                        frozen_reclick_streak = 0
+                                    elif progress >= 0.003:
+                                        # Slow/heavy bar debuff IS creeping in the right direction:
+                                        # allow generous 0.38s before assuming stuck (0 false re-clicks!)
+                                        frozen_reclick_streak = 0
+                                        if (now - stuck_since_t) >= 0.38 and (now - last_reclick_t) >= 0.30:
+                                            self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
+                                            self._controller.notify_watchdog_reclick(now)
+                                            stuck_since_t = now
+                                            stuck_start_bar = bc
+                                            last_reclick_t = now
+                                            reclicked = True
+                                    else:
+                                        # Dead-still frozen bar, dropped click, or inverted control:
+                                        # 1st unstick at 0.16s; if dead-still >=2x (boss Freeze Bar!),
+                                        # switch to brisk 0.12s (~8/s) freeze-break pulses!
+                                        is_frozen_solid = (
+                                            frozen_reclick_streak >= 2
+                                            and abs(bc - stuck_start_bar) < 0.003
+                                            and abs(ctrl.error) >= 0.06
+                                        )
+                                        wait_lim = 0.12 if is_frozen_solid else 0.16
+                                        cd_lim = 0.12 if is_frozen_solid else 0.22
+                                        if (now - stuck_since_t) >= wait_lim and (now - last_reclick_t) >= cd_lim:
+                                            self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
+                                            self._controller.notify_watchdog_reclick(now)
+                                            self._controller._bar_vel = 0.0
+                                            stuck_since_t = now
+                                            stuck_start_bar = bc
+                                            last_reclick_t = now
+                                            frozen_reclick_streak += 1
+                                            reclicked = True
+                                            freeze_breaking = is_frozen_solid
 
                             if det.metronome_active:
                                 ang_txt = f"{det.metronome_angle:.0f}°" if det.metronome_angle is not None else "-"
@@ -736,6 +771,12 @@ class FishingBot:
                                     reel_msg = f"Lullaby Metronome: {ang_txt} [KLIK TARGET!] ({det.metronome_box_count} kotak)"
                                 else:
                                     reel_msg = f"Lullaby Metronome: {ang_txt} ({det.metronome_box_count} kotak)"
+                            elif ctrl.controls_inverted:
+                                reel_msg = "Anti-Boss: Kontrol Terbalik aktif (auto-invert)!"
+                            elif ctrl.blind_tracking:
+                                reel_msg = "Anti-Boss: Bar hilang sementara (prediksi aktif)..."
+                            elif freeze_breaking:
+                                reel_msg = "Anti-Boss: Bar Freeze terdeteksi (auto-unfreeze)..."
                             elif reclicked:
                                 reel_msg = "Re-sync klik otomatis (bar sempat stuck)..."
                             elif anomaly_rescued:

@@ -20,6 +20,9 @@ class ControlOutput:
     breaking_perfect: bool = False
     chasing_crit: bool = False
     metronome_hit: bool = False
+    blind_tracking: bool = False
+    controls_inverted: bool = False
+    want_move_right: bool = False
 
 
 class ReelController:
@@ -66,6 +69,18 @@ class ReelController:
         self._metro_cooldown_until: float = 0.0
         self._metro_outside_since: Optional[float] = None
 
+        # Anti-Boss v2 adaptive physics & anomaly resilience (zero overhead on normal fish)
+        self._est_bar_accel: float = 2.40          # Online bar acceleration estimate (clamped 1.2..5.5)
+        self._prev_bar_vel: float = 0.0
+        self._last_good_bar_t: Optional[float] = None
+        self._blind_bar_c: Optional[float] = None  # Bounded dead-reckoning ONLY when bar is invisible >60ms
+        self._blind_vel: float = 0.0
+        self._blind_last_t: Optional[float] = None
+        self._controls_inverted: bool = False
+        self._inv_score: float = 0.0
+        self._inv_cooldown_until: float = 0.0
+        self._reclicks_during_inv: int = 0
+
     def reset(self) -> None:
         self._prev_bar = None
         self._prev_fish = None
@@ -92,6 +107,28 @@ class ReelController:
         self._metro_tap_until = 0.0
         self._metro_cooldown_until = 0.0
         self._metro_outside_since = None
+        self._est_bar_accel = 2.40
+        self._prev_bar_vel = 0.0
+        self._last_good_bar_t = None
+        self._blind_bar_c = None
+        self._blind_vel = 0.0
+        self._blind_last_t = None
+        self._controls_inverted = False
+        self._inv_score = 0.0
+        self._inv_cooldown_until = 0.0
+        self._reclicks_during_inv = 0
+
+    def notify_watchdog_reclick(self, now: float) -> None:
+        """Called when state_machine forces a hardware click re-sync.
+
+        Distinguishes dropped clicks (immediately fixed by 1 re-click) from
+        genuine Inverted Controls (continues accelerating wrong way AFTER re-click!).
+        """
+        if self._inv_score > 0.02:
+            self._reclicks_during_inv += 1
+
+    def _apply_inversion(self, want_right: bool) -> bool:
+        return (not want_right) if self._controls_inverted else want_right
 
     def update(self, det: DetectionResult, now: float) -> ControlOutput:
         if self._reel_start_t is None:
@@ -148,14 +185,56 @@ class ReelController:
                 metronome_hit=hit_now,
             )
 
-        # Hold current output briefly if fish or bar momentarily dropped for 1 frame
+        # Track real camera bar vs invisible/blinking bar blind-drift estimator:
+        # 1) When det.bar_detected is True (99.9% of frames), use 100% real camera bar_c.
+        # 2) ONLY when bar vanishes >60ms while fish is still alive (boss invisible/blink
+        #    passive), run a conservative damped drift estimator so the bar shadows the
+        #    moving fish instead of freezing bar_c & slamming endlessly into a wall!
         if det.fish_detected and det.fish_x is not None:
             self._last_fresh_fish_t = now
             fish_x = det.fish_x
         else:
             fish_x = self._prev_fish
-        bar_c = det.bar_center if det.bar_center is not None else self._prev_bar
+
         bar_w = det.bar_width if det.bar_width is not None else 0.14
+        blind_tracking = False
+        if det.bar_detected and det.bar_center is not None:
+            bar_c = det.bar_center
+            self._last_good_bar_t = now
+            self._blind_bar_c = None
+            self._blind_last_t = None
+        elif (
+            self._prev_bar is not None
+            and self._last_good_bar_t is not None
+            and (now - self._last_good_bar_t) >= 0.06
+        ):
+            # Bar genuinely vanished (invisible/blinking boss passive) -> conservative drift
+            blind_tracking = True
+            if self._blind_bar_c is None:
+                self._blind_bar_c = self._prev_bar
+                self._blind_vel = max(-1.8, min(1.8, self._bar_vel * 0.75))
+                self._blind_last_t = now
+            dt_bl = max(0.0, min(0.05, now - (self._blind_last_t or now)))
+            self._blind_last_t = now
+            if dt_bl > 0.0:
+                a_bl = max(1.0, min(2.8, self._est_bar_accel * 0.85))
+                push_dir = -1.0 if self._controls_inverted else 1.0
+                acc_dir = push_dir if self._holding else -push_dir
+                self._blind_vel = (self._blind_vel + acc_dir * a_bl * dt_bl) * (0.94 ** (dt_bl * 60.0))
+                self._blind_vel = max(-2.2, min(2.2, self._blind_vel))
+                half_w_bl = bar_w * 0.5
+                next_bl = self._blind_bar_c + self._blind_vel * dt_bl
+                if next_bl <= half_w_bl:
+                    next_bl = half_w_bl
+                    self._blind_vel = max(0.0, self._blind_vel)
+                elif next_bl >= 1.0 - half_w_bl:
+                    next_bl = 1.0 - half_w_bl
+                    self._blind_vel = min(0.0, self._blind_vel)
+                self._blind_bar_c = next_bl
+            bar_c = self._blind_bar_c
+            self._bar_vel = self._blind_vel
+        else:
+            bar_c = self._prev_bar
 
         if fish_x is None or bar_c is None:
             return ControlOutput(
@@ -164,6 +243,7 @@ class ReelController:
                 bar_vel=self._bar_vel,
                 fish_vel=self._fish_vel,
                 signal=0.0,
+                want_move_right=self._apply_inversion(self._holding),
             )
 
         # Estimate smoothed velocities ONLY from real camera measurements.
@@ -171,40 +251,108 @@ class ReelController:
         # so bar_vel doesn't sawtooth, while guaranteeing >=30ms always updates cleanly
         # (prevents any frozen-frame / wall deadlock!).
         if self._prev_fresh_t is None:
-            if det.bar_center is not None:
+            if det.bar_detected and det.bar_center is not None:
                 self._prev_bar = bar_c
-            if det.fish_x is not None:
+            if det.fish_detected and det.fish_x is not None:
                 self._prev_fish = fish_x
             self._prev_fresh_t = now
         else:
             dt_f = now - self._prev_fresh_t
             is_brief_dup = (
-                det.bar_center is not None
+                det.bar_detected
+                and det.bar_center is not None
+                and det.fish_detected
                 and det.fish_x is not None
                 and bar_c == self._prev_bar
                 and fish_x == self._prev_fish
                 and dt_f < 0.030
             )
             if not is_brief_dup and 0.004 <= dt_f <= 0.25:
-                alpha_b = min(0.55, dt_f / (dt_f + 0.032))
-                if self._prev_bar is not None and det.bar_center is not None:
-                    inst_bv = max(-4.0, min(4.0, (bar_c - self._prev_bar) / dt_f))
+                if self._prev_bar is not None and det.bar_detected and det.bar_center is not None:
+                    inst_bv = max(-4.5, min(4.5, (bar_c - self._prev_bar) / dt_f))
+                    # Instant post-bounce velocity snap: if a bouncy boss or wall flips
+                    # bar velocity sharply opposite to _bar_vel, jump alpha -> 0.78 so
+                    # braking reacts in 1 frame (~10ms) instead of 60ms EMA lag!
+                    is_sharp_bounce = (inst_bv * self._bar_vel) < -0.18
+                    alpha_b = 0.78 if is_sharp_bounce else min(0.55, dt_f / (dt_f + 0.032))
+                    prev_bv = self._bar_vel
                     self._bar_vel = (1.0 - alpha_b) * self._bar_vel + alpha_b * inst_bv
+
+                    # Online acceleration & Inverted-Control proof (strictly mid-track,
+                    # steady hold >=0.12s, zero wall interference!)
+                    bar_l_c = det.bar_left if det.bar_left is not None else (bar_c - bar_w * 0.5)
+                    bar_r_c = det.bar_right if det.bar_right is not None else (bar_c + bar_w * 0.5)
+                    away_from_walls = (bar_l_c > 0.035) and (bar_r_c < 0.965)
+                    steady_hold_dt = now - self._last_flip_t
+                    if away_from_walls and steady_hold_dt >= 0.09 and not is_sharp_bounce:
+                        inst_acc = (self._bar_vel - prev_bv) / dt_f
+                        expected_sign = (
+                            (-1.0 if self._controls_inverted else 1.0)
+                            if self._holding
+                            else (1.0 if self._controls_inverted else -1.0)
+                        )
+                        signed_acc = inst_acc * expected_sign
+                        signed_vel = self._bar_vel * expected_sign
+                        # Learn real bar acceleration magnitude for slippery/heavy auto-damping
+                        if signed_acc >= 0.70 and abs(inst_acc) <= 8.0:
+                            self._est_bar_accel = 0.90 * self._est_bar_accel + 0.10 * min(5.5, max(1.2, signed_acc))
+
+                        # Strict physics-proven Inverted Control detector:
+                        # Only accumulates when steady >=0.14s away from walls AND bar is BOTH
+                        # moving AND accelerating further in the OPPOSITE direction!
+                        if now >= self._inv_cooldown_until and steady_hold_dt >= 0.14:
+                            if signed_vel <= -0.28 and signed_acc <= -0.60:
+                                self._inv_score += dt_f
+                            elif signed_acc >= 0.40 or signed_vel >= 0.25:
+                                self._inv_score = max(0.0, self._inv_score - 2.5 * dt_f)
+                                if self._inv_score == 0.0:
+                                    self._reclicks_during_inv = 0
+                            # Flip ONLY after sustained wrong-way acceleration surviving a
+                            # watchdog re-click (0.32s) OR unambiguous 0.48s mid-track flight!
+                            if (self._inv_score >= 0.32 and self._reclicks_during_inv >= 1) or self._inv_score >= 0.48:
+                                self._controls_inverted = not self._controls_inverted
+                                self._inv_score = 0.0
+                                self._reclicks_during_inv = 0
+                                self._inv_cooldown_until = now + 0.80
+                                self._holding = not self._holding
+                                self._last_flip_t = now
+                    elif not away_from_walls and now >= self._inv_cooldown_until and steady_hold_dt >= 0.22:
+                        # Opposite-wall pin proof: if pinned on the WRONG wall even AFTER
+                        # watchdog already sent a hardware re-click!
+                        want_right_cur = self._apply_inversion(self._holding)
+                        pinned_wrong_wall = (
+                            (want_right_cur and bar_l_c <= 0.025)
+                            or ((not want_right_cur) and bar_r_c >= 0.975)
+                        )
+                        if pinned_wrong_wall and self._reclicks_during_inv >= 1:
+                            self._inv_score += dt_f
+                            if self._inv_score >= 0.30:
+                                self._controls_inverted = not self._controls_inverted
+                                self._inv_score = 0.0
+                                self._reclicks_during_inv = 0
+                                self._inv_cooldown_until = now + 0.80
+                                self._holding = not self._holding
+                                self._last_flip_t = now
+                        else:
+                            self._inv_score = max(0.0, self._inv_score - 1.5 * dt_f)
+
+                    self._prev_bar_vel = self._bar_vel
+
                 alpha_f = min(0.45, dt_f / (dt_f + 0.045))
-                if self._prev_fish is not None and det.fish_x is not None:
+                if self._prev_fish is not None and det.fish_detected and det.fish_x is not None:
                     inst_fv = max(-4.0, min(4.0, (fish_x - self._prev_fish) / dt_f))
                     self._fish_vel = (1.0 - alpha_f) * self._fish_vel + alpha_f * inst_fv
-                if det.bar_center is not None:
+                if det.bar_detected and det.bar_center is not None:
                     self._prev_bar = bar_c
-                if det.fish_x is not None:
+                if det.fish_detected and det.fish_x is not None:
                     self._prev_fish = fish_x
                 self._prev_fresh_t = now
             elif dt_f > 0.25:
                 self._bar_vel = 0.0
                 self._fish_vel = 0.0
-                if det.bar_center is not None:
+                if det.bar_detected and det.bar_center is not None:
                     self._prev_bar = bar_c
-                if det.fish_x is not None:
+                if det.fish_detected and det.fish_x is not None:
                     self._prev_fish = fish_x
                 self._prev_fresh_t = now
 
@@ -281,9 +429,9 @@ class ReelController:
                                 - max(0.36, self.config.kd) * self._bar_vel
                             )
                             if slip_sig > 0.005:
-                                self._holding = True
+                                self._holding = self._apply_inversion(True)
                             elif slip_sig < -0.005:
-                                self._holding = False
+                                self._holding = self._apply_inversion(False)
 
                             return ControlOutput(
                                 hold_mouse=self._holding,
@@ -292,6 +440,9 @@ class ReelController:
                                 fish_vel=self._fish_vel,
                                 signal=slip_sig,
                                 breaking_perfect=True,
+                                blind_tracking=blind_tracking,
+                                controls_inverted=self._controls_inverted,
+                                want_move_right=slip_sig > 0.0,
                             )
                         else:
                             # Safety cap hit without confirming outside: recover progress briefly
@@ -401,35 +552,80 @@ class ReelController:
         )
         edge_margin = max(0.025, min(0.135, bar_w * self.config.edge_snap_ratio))
         if fish_is_fresh and target_x <= edge_margin:
-            self._holding = False
-            return ControlOutput(False, error, self._bar_vel, self._fish_vel, -1.0, chasing_crit=chasing_crit)
+            want_r = False
+            new_hold = self._apply_inversion(want_r)
+            if new_hold != self._holding:
+                self._holding = new_hold
+                self._last_flip_t = now
+            return ControlOutput(
+                self._holding,
+                error,
+                self._bar_vel,
+                self._fish_vel,
+                -1.0,
+                chasing_crit=chasing_crit,
+                blind_tracking=blind_tracking,
+                controls_inverted=self._controls_inverted,
+                want_move_right=want_r,
+            )
         if fish_is_fresh and target_x >= (1.0 - edge_margin):
-            self._holding = True
-            return ControlOutput(True, error, self._bar_vel, self._fish_vel, 1.0, chasing_crit=chasing_crit)
+            want_r = True
+            new_hold = self._apply_inversion(want_r)
+            if new_hold != self._holding:
+                self._holding = new_hold
+                self._last_flip_t = now
+            return ControlOutput(
+                self._holding,
+                error,
+                self._bar_vel,
+                self._fish_vel,
+                1.0,
+                chasing_crit=chasing_crit,
+                blind_tracking=blind_tracking,
+                controls_inverted=self._controls_inverted,
+                want_move_right=want_r,
+            )
 
-        # Soft deadzone on fish_vel suppresses 1-2px detector flicker when fish is steady
+        # Soft deadzone on fish_vel suppresses 1-2px detector flicker when fish is steady;
+        # tighten deadzone & raise feedforward when bar shrinks super narrow (<9%) so
+        # steady-state tracking lag stays strictly inside the tiny bar half-width!
+        narrow_frac = max(0.0, min(1.0, (0.09 - bar_w) / 0.065)) if bar_w < 0.09 else 0.0
+        fv_dz = 0.08 - 0.055 * narrow_frac
         fv = self._fish_vel
-        fv_clean = 0.0 if abs(fv) < 0.08 else math.copysign(abs(fv) - 0.08, fv)
-        target_vel = 0.0 if chasing_crit else (self.config.fish_vel_weight * fv_clean)
+        fv_clean = 0.0 if abs(fv) < fv_dz else math.copysign(abs(fv) - fv_dz, fv)
+        fw_eff = min(0.95, self.config.fish_vel_weight + 0.28 * narrow_frac)
+        target_vel = 0.0 if chasing_crit else (fw_eff * fv_clean)
 
-        # Gentle relative quadratic stopping brake reduces overshoot on fast fish jumps
-        # while staying 100% anchored to real camera bar_c (zero hallucinated drift!)
+        # Passive bounded gain scheduling (1.00x on normal bars -> ZERO feel regression!):
+        # 1) Narrow/shrunk bar (<9%): stronger centering + damping so tiny bar tracks tightly.
+        # 2) Slippery/fast bar (>3.0 accel): stronger braking; heavy/slow bar: slightly lighter.
+        narrow_kp_boost = 1.0 + 0.65 * narrow_frac
+        narrow_kd_boost = 1.0 + 0.35 * narrow_frac
+        accel_scale = max(0.85, min(1.45, math.sqrt(self._est_bar_accel / 2.40)))
+        kd_eff = self.config.kd * min(1.55, narrow_kd_boost * accel_scale)
+        kp_eff = self.config.kp * (0.75 if blind_tracking else narrow_kp_boost)
+        brake_k = min(0.14, 0.08 * min(1.50, narrow_kd_boost * accel_scale))
+
+        # Relative quadratic stopping brake reduces overshoot on fast fish jumps & bouncy bars
         rel_v = self._bar_vel - target_vel
-        brake_pos = 0.08 * rel_v * abs(rel_v)
-        signal = self.config.kp * (error - brake_pos) + self.config.kd * (target_vel - self._bar_vel)
+        brake_pos = brake_k * rel_v * abs(rel_v)
+        signal = kp_eff * (error - brake_pos) + kd_eff * (target_vel - self._bar_vel)
 
-        # Tight clean deadband (eliminates wide-bar 0.032 wobble!) + Roblox-safe 26ms
-        # minimum pulse width so 60Hz Roblox never drops a click (bypassed on big error).
+        # Tight clean deadband + Roblox-safe minimum pulse width (20ms for tiny shrunk bars,
+        # 26ms normal — still well above Roblox 16.6ms tick, bypassed on big error >5%).
         db = min(self.config.deadband, 0.004)
-        desired = self._holding
+        cur_want_right = self._apply_inversion(self._holding)
+        want_right = cur_want_right
         if signal > db:
-            desired = True
+            want_right = True
         elif signal < -db:
-            desired = False
+            want_right = False
 
-        if desired != self._holding:
-            if abs(error) > 0.05 or (now - self._last_flip_t) >= 0.026:
-                self._holding = desired
+        desired_hold = self._apply_inversion(want_right)
+        min_dwell = 0.020 if bar_w < 0.08 else 0.026
+        if desired_hold != self._holding:
+            if abs(error) > 0.05 or (now - self._last_flip_t) >= min_dwell:
+                self._holding = desired_hold
                 self._last_flip_t = now
 
         return ControlOutput(
@@ -439,4 +635,7 @@ class ReelController:
             fish_vel=self._fish_vel,
             signal=signal,
             chasing_crit=chasing_crit,
+            blind_tracking=blind_tracking,
+            controls_inverted=self._controls_inverted,
+            want_move_right=self._apply_inversion(self._holding),
         )
