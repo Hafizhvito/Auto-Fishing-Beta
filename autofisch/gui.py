@@ -39,8 +39,8 @@ PID_PRESETS = {
 
 # (key, label): (cast_hold, recast_delay, wait_timeout, post_cast, reel_grace)
 SPEED_PRESETS = {
-    "turbo": ("Turbo (Ultra Cepat)", (0.20, 0.52, 3.8, 0.08, 0.35)),
-    "fast": ("Fast (Ngebut / Lure 100%)", (0.22, 0.58, 4.2, 0.08, 0.40)),
+    "turbo": ("Turbo (Ultra Cepat)", (0.28, 0.68, 3.6, 0.08, 0.35)),
+    "fast": ("Fast (Ngebut / Lure 100%)", (0.32, 0.75, 4.2, 0.08, 0.38)),
     "medium": ("Medium (Seimbang)", (0.45, 0.80, 6.0, 0.10, 0.45)),
     "slow": ("Slow (Santai / Anti-Lag)", (0.75, 1.25, 10.0, 0.15, 0.60)),
 }
@@ -1174,6 +1174,8 @@ class AutoFischApp:
                 ):
                     matched_key = k
                     self.speed_var.set(lbl)
+                    self.config.post_cast_delay_sec = vals[3]
+                    self.config.reel_end_grace_sec = vals[4]
                     break
             if matched_key is None:
                 self.config.speed_preset = "custom"

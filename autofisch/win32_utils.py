@@ -278,13 +278,13 @@ def ensure_roblox_cast_ready(roblox_rect: Optional[Tuple[int, int, int, int]]) -
             break
 
     move_cursor(safe_x, safe_y)
-    time.sleep(0.012)
+    time.sleep(0.020)
     if not is_roblox_foreground():
         time.sleep(0.025)
         mouse_down()
         time.sleep(0.020)
         mouse_up()
-        time.sleep(0.14)
+        time.sleep(0.20)
 
 
 def is_roblox_foreground() -> bool:

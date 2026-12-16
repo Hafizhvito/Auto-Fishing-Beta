@@ -489,10 +489,10 @@ class FishingBot:
                         # Make sure Roblox is focused & cursor is inside safe center viewport
                         # (away from Chat, Leaderboard, Topbar, Hotbar, and Auto-FISCH GUI)
                         ensure_roblox_cast_ready(roblox_rect)
-                        # Guaranteed clean rising edge before every cast
+                        # Guaranteed clean rising edge (>=2 full 60 FPS Roblox frames) before cast
                         mouse_up()
                         self._mouse_is_down = False
-                        if not self._sleep_interruptible(0.015, stop_ev):
+                        if not self._sleep_interruptible(0.035, stop_ev):
                             break
 
                         self._set_telemetry(
@@ -576,9 +576,14 @@ class FishingBot:
                                 last_shake_time = now
 
                         # Timeout failsafe -> recast (wait briefly if UI Nav just closed
-                        # so Roblox doesn't swallow the next cast click!)
+                        # so Roblox doesn't swallow the next cast click!).
+                        # When Auto-Shake is active (<100% Lure), guarantee at least 5.5s
+                        # so Turbo/Fast short timeouts never interrupt shaking mid-way.
                         elapsed_wait = now - state_entered
-                        if elapsed_wait >= self.config.wait_timeout_sec:
+                        effective_timeout = float(self.config.wait_timeout_sec)
+                        if shake_mode != "off":
+                            effective_timeout = max(effective_timeout, 5.5)
+                        if elapsed_wait >= effective_timeout:
                             exited_nav = self._exit_ui_navigation()
                             if exited_nav:
                                 if not self._sleep_interruptible(0.06, stop_ev):
@@ -612,22 +617,13 @@ class FishingBot:
                     elif state == BotState.REELING:
                         # Anomaly rescue (ONLY while actively REELING): if a boss/event
                         # freeze, ice-tint, or color-shift breaks the rod's normal bar
-                        # palette, rescue tracking via universal contrast-bar + fish-pill
-                        # fallback so focus NEVER drops mid-catch!
+                        # palette, rescue tracking via universal contrast-bar fallback.
+                        # CRITICAL: NEVER fabricate det.fish_detected on empty post-catch
+                        # water when NO anomaly bar was found — otherwise blind_tracking
+                        # would hold LMB after the catch ends and cause stuttered/missed casts!
                         anomaly_rescued = False
                         if not det.bar_detected and not det.metronome_active:
-                            af = (
-                                det.fish_x
-                                if det.fish_detected
-                                else detector.detect_anomaly_fish(frame_rgb, last_good_fish_x)
-                            )
-                            if af is not None and not det.fish_detected:
-                                det.fish_x = af
-                                det.fish_detected = True
-                                det.fish_confidence = 0.40
-                            # Only rescue anomaly bar if fish is visible or recently seen (<0.55s)
-                            # so genuine post-catch empty water NEVER holds REELING open!
-                            if det.fish_detected or (now - last_seen_fish) < 0.55:
+                            if det.fish_detected or (now - last_seen_bar) < 0.25:
                                 ab = detector.detect_anomaly_bar(
                                     frame_rgb, last_good_bar_c, last_good_bar_w
                                 )
@@ -639,12 +635,19 @@ class FishingBot:
                                     det.bar_detected = True
                                     det.active = True
                                     anomaly_rescued = True
+                                    # Only rescue fish pill when a real anomaly bar was confirmed!
+                                    if not det.fish_detected:
+                                        af = detector.detect_anomaly_fish(frame_rgb, last_good_fish_x)
+                                        if af is not None:
+                                            det.fish_x = af
+                                            det.fish_detected = True
+                                            det.fish_confidence = 0.40
 
-                        if det.fish_detected:
+                        if det.fish_detected and (det.bar_detected or det.fish_confidence >= 0.55):
                             last_seen_fish = now
                             if det.fish_x is not None:
                                 last_good_fish_x = det.fish_x
-                                if det.fish_confidence >= 0.35:
+                                if det.fish_confidence >= 0.55:
                                     if fish_move_anchor_x is None:
                                         fish_move_anchor_x = det.fish_x
                                     elif abs(det.fish_x - fish_move_anchor_x) >= 0.008:
@@ -675,6 +678,33 @@ class FishingBot:
                         should_end = (bar_gone and not fish_still_alive) or bar_gone_hard or fish_gone_long
 
                         if not should_end:
+                            # Catch-ending clean release: once BOTH bar & fish vanish for >=0.08s
+                            # (not a 1-frame flicker and not an invisible-bar boss where fish is
+                            # still visible), release LMB immediately so Roblox gets a clean
+                            # mouse_up() right as the minigame closes — zero stray clicks!
+                            both_vanished_cleanly = (
+                                (not det.bar_detected)
+                                and (not det.fish_detected)
+                                and (not det.metronome_active)
+                                and (now - last_seen_bar) >= 0.08
+                                and (now - last_seen_fish) >= 0.08
+                            )
+                            if both_vanished_cleanly:
+                                self._set_mouse(False)
+                                self._set_telemetry(
+                                    run_id=run_id,
+                                    state=BotState.REELING,
+                                    fps=fps_val,
+                                    holding_mouse=False,
+                                    roi_rect=roi_tuple,
+                                    roblox_found=roblox_rect is not None,
+                                    detection=det,
+                                    control=None,
+                                    message="Menyelesaikan tangkapan...",
+                                )
+                                self._pace_loop(loop_t0)
+                                continue
+
                             ctrl = self._controller.update(det, now)
                             # Display confirmed/held (!) drop-zone marker only when Auto-CRIT is on
                             if self.config.halibut_auto_crit:

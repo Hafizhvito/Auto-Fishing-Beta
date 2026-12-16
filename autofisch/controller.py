@@ -198,13 +198,24 @@ class ReelController:
 
         bar_w = det.bar_width if det.bar_width is not None else 0.14
         blind_tracking = False
+        # ONLY enter blind-tracking if a REAL detector fish hit (conf >= 0.55) is
+        # visibly present on screen (genuine invisible/blinking boss passive).
+        # NEVER activate after a catch ends or on low-confidence fallback hits!
+        fish_alive_for_blind = (
+            det.fish_detected and det.fish_confidence >= 0.55
+        ) or (
+            self._blind_bar_c is not None
+            and self._last_fresh_fish_t is not None
+            and (now - self._last_fresh_fish_t) < 0.20
+        )
         if det.bar_detected and det.bar_center is not None:
             bar_c = det.bar_center
             self._last_good_bar_t = now
             self._blind_bar_c = None
             self._blind_last_t = None
         elif (
-            self._prev_bar is not None
+            fish_alive_for_blind
+            and self._prev_bar is not None
             and self._last_good_bar_t is not None
             and (now - self._last_good_bar_t) >= 0.06
         ):
@@ -453,13 +464,16 @@ class ReelController:
 
         # ------------------------------------------------------------------
         # Optional Halibut Harpoon Auto-CRIT (!):
-        # 1. Remember (!) position for 0.90s AFTER the badge disappears so the
-        #    bar stays underneath until ALL falling harpoon arrows finish landing!
-        # 2. Cover BOTH fish + (!) simultaneously whenever within bar width.
+        # 1. Remember (!) position for 0.72s AFTER the badge disappears so the
+        #    bar stays underneath until falling harpoon arrows finish landing.
+        # 2. Continuous 3-zone joint geometry maximizes SIMULTANEOUS coverage
+        #    of BOTH fish (|) AND (!) inside the bar with rock-steady parking
+        #    (eliminates bouncing / "mental-mentul" on wide Halibut bars!).
         # ------------------------------------------------------------------
-        crit_hold_after_sec = 0.90
+        crit_hold_after_sec = 0.72
         raw_target_x = fish_x
         chasing_crit = False
+        joint_parked = False
 
         if self.config.halibut_auto_crit:
             if det.excl_x is not None:
@@ -497,7 +511,7 @@ class ReelController:
                     and self._excl_last_seen_t is not None
                     and (now - self._excl_last_seen_t) > crit_hold_after_sec
                 ):
-                    # Falling arrows have finished -> clear memory and return to fish
+                    # Falling arrows have finished -> clear memory and return smoothly to fish
                     self._active_excl_x = None
                     self._excl_last_seen_t = None
                     self._crit_chase_start_t = None
@@ -506,22 +520,39 @@ class ReelController:
                 excl_x = self._active_excl_x
                 dist = abs(excl_x - fish_x)
                 half_b = bar_w * 0.5
-                # Joint coverage: whenever both fish AND (!) fit inside the bar together
-                # (<= 94% of bar width), aim squarely at their midpoint so BOTH stay inside
-                # the bar simultaneously with balanced margin on both sides!
-                if dist <= bar_w * 0.94:
+                m_both = min(0.026, bar_w * 0.10)
+                lo_j = max(half_b, max(fish_x, excl_x) - (half_b - m_both))
+                hi_j = min(1.0 - half_b, min(fish_x, excl_x) + (half_b - m_both))
+
+                if lo_j <= hi_j:
+                    # Zone 1: BOTH fish (|) AND (!) fit comfortably with safety margin!
+                    # Park calmly near current bar_c inside [lo_j, hi_j] (gently biased
+                    # toward the balanced midpoint) so the bar glides in and STAYS STILL
+                    # covering both simultaneously instead of oscillating left-right!
+                    mid_j = 0.5 * (lo_j + hi_j)
+                    clamped_c = max(lo_j, min(hi_j, bar_c))
+                    raw_target_x = 0.72 * clamped_c + 0.28 * mid_j
+                    joint_parked = (lo_j - 0.008) <= bar_c <= (hi_j + 0.008)
+                    chasing_crit = True
+                    self._crit_chase_start_t = None
+                elif dist <= bar_w * 0.92:
+                    # Zone 2: Tight simultaneous fit (dist <= 92% of bar_w -> >=4% margin
+                    # on both ends!): center squarely on the midpoint so BOTH (|) and (!)
+                    # stay safely inside the bar at the same time for max progress + CRIT!
                     joint_c = 0.5 * (fish_x + excl_x)
                     raw_target_x = max(half_b, min(1.0 - half_b, joint_c))
                     chasing_crit = True
                     self._crit_chase_start_t = None
                 else:
-                    # Far (!): bring near edge of bar onto (!) (staying as close to fish
-                    # as physically possible) and hold until falling arrow lands
+                    # Zone 3: Far (!): keep (!) safely inside the bar edge (~14% of bar_w
+                    # margin) so the falling arrow ALWAYS lands a CRIT while stretching
+                    # the bar as close as physically possible toward fish (|)!
                     if self._crit_chase_start_t is None:
                         self._crit_chase_start_t = now
                     if (now - self._crit_chase_start_t) <= 1.15:
                         toward_fish = 1.0 if fish_x > excl_x else -1.0
-                        far_c = excl_x + toward_fish * (bar_w * 0.38)
+                        edge_off = max(0.02, half_b - min(0.038, bar_w * 0.14))
+                        far_c = excl_x + toward_fish * edge_off
                         raw_target_x = max(half_b, min(1.0 - half_b, far_c))
                         chasing_crit = True
         else:
@@ -529,14 +560,16 @@ class ReelController:
             self._excl_last_seen_t = None
             self._crit_chase_start_t = None
 
-        # Smooth target transitions ONLY during Halibut Auto-CRIT (!) and its brief
-        # 0.16s handoff back to fish — NEVER add smoothing lag on fast/teleporting fish!
+        # Instant sprint toward new (!) targets (zero start delay so arrows never miss!),
+        # with light smoothing only for small jitter and brief 0.18s handoff back to fish.
         if chasing_crit:
-            self._crit_handoff_until = now + 0.16
+            self._crit_handoff_until = now + 0.18
         if self._smooth_target_x is None:
             target_x = raw_target_x
-        elif chasing_crit or (now < self._crit_handoff_until and abs(raw_target_x - self._smooth_target_x) > 0.04):
-            target_x = 0.35 * raw_target_x + 0.65 * self._smooth_target_x
+        elif chasing_crit and abs(raw_target_x - self._smooth_target_x) < 0.08:
+            target_x = 0.55 * raw_target_x + 0.45 * self._smooth_target_x
+        elif (not chasing_crit) and now < self._crit_handoff_until and abs(raw_target_x - self._smooth_target_x) > 0.025:
+            target_x = 0.45 * raw_target_x + 0.55 * self._smooth_target_x
         else:
             target_x = raw_target_x
         self._smooth_target_x = target_x
@@ -596,15 +629,38 @@ class ReelController:
         fw_eff = min(0.95, self.config.fish_vel_weight + 0.28 * narrow_frac)
         target_vel = 0.0 if chasing_crit else (fw_eff * fv_clean)
 
-        # Passive bounded gain scheduling (1.00x on normal bars -> ZERO feel regression!):
+        # Passive bounded gain scheduling:
         # 1) Narrow/shrunk bar (<9%): stronger centering + damping so tiny bar tracks tightly.
-        # 2) Slippery/fast bar (>3.0 accel): stronger braking; heavy/slow bar: slightly lighter.
+        # 2) Wide bar (>18%, e.g. Halibut ~30-35%) & Auto-CRIT: calibrated time-optimal
+        #    stopping curve (quadratic v|v|/(2a) + matched linear lead) so the bar sprints
+        #    fast to (!) and parks dead-steady with ZERO bouncing ("mental-mentul")!
+        # 3) Slippery/fast bar (>3.0 accel): stronger velocity damping; heavy/slow: earlier brake.
         narrow_kp_boost = 1.0 + 0.65 * narrow_frac
         narrow_kd_boost = 1.0 + 0.35 * narrow_frac
+        wide_frac = max(0.0, min(1.0, (bar_w - 0.18) / 0.16)) if bar_w > 0.18 else 0.0
+        crit_or_wide = max(wide_frac, 0.85 if (chasing_crit or now < self._crit_handoff_until) else 0.0)
         accel_scale = max(0.85, min(1.45, math.sqrt(self._est_bar_accel / 2.40)))
-        kd_eff = self.config.kd * min(1.55, narrow_kd_boost * accel_scale)
-        kp_eff = self.config.kp * (0.75 if blind_tracking else narrow_kp_boost)
-        brake_k = min(0.14, 0.08 * min(1.50, narrow_kd_boost * accel_scale))
+
+        # Keep linear kd well-balanced with quadratic brake_k so long sprints arrive
+        # fast (never short-stopping early!) while near-target parking is rock-steady.
+        near_target = abs(error) < max(0.06, bar_w * 0.28)
+        wide_kd_boost = 1.0 + ((0.30 if near_target else 0.08) * crit_or_wide)
+        kd_eff = self.config.kd * min(1.65, narrow_kd_boost * wide_kd_boost * accel_scale)
+
+        if blind_tracking:
+            kp_eff = self.config.kp * 0.75
+        elif joint_parked:
+            # Already covering BOTH (|) and (!) with margin -> prioritize velocity=0 parking!
+            kp_eff = self.config.kp * 0.75
+        elif crit_or_wide > 0.0 and near_target:
+            kp_eff = self.config.kp * (1.0 - 0.12 * crit_or_wide)
+        else:
+            kp_eff = self.config.kp * narrow_kp_boost
+
+        # Calibrated quadratic stopping distance: arrives fast & brakes right on target!
+        a_phys = max(1.5, min(4.2, self._est_bar_accel))
+        stop_frac = 0.48 + 0.18 * crit_or_wide
+        brake_k = max(0.08, min(0.18, (stop_frac / (2.0 * a_phys)) * narrow_kd_boost))
 
         # Relative quadratic stopping brake reduces overshoot on fast fish jumps & bouncy bars
         rel_v = self._bar_vel - target_vel
@@ -612,8 +668,13 @@ class ReelController:
         signal = kp_eff * (error - brake_pos) + kd_eff * (target_vel - self._bar_vel)
 
         # Tight clean deadband + Roblox-safe minimum pulse width (20ms for tiny shrunk bars,
-        # 26ms normal — still well above Roblox 16.6ms tick, bypassed on big error >5%).
-        db = min(self.config.deadband, 0.004)
+        # 26ms normal — calmly wider deadband when parked inside a wide/CRIT overlap zone).
+        if joint_parked and abs(self._bar_vel) < 0.20:
+            db = max(0.014, min(0.022, self.config.deadband * 2.0))
+        elif crit_or_wide >= 0.45 and abs(error) < bar_w * 0.22 and abs(self._bar_vel) < 0.18:
+            db = max(0.010, min(0.016, self.config.deadband * 1.4))
+        else:
+            db = min(self.config.deadband, 0.004)
         cur_want_right = self._apply_inversion(self._holding)
         want_right = cur_want_right
         if signal > db:
@@ -624,7 +685,8 @@ class ReelController:
         desired_hold = self._apply_inversion(want_right)
         min_dwell = 0.020 if bar_w < 0.08 else 0.026
         if desired_hold != self._holding:
-            if abs(error) > 0.05 or (now - self._last_flip_t) >= min_dwell:
+            urgent_err = 0.075 if crit_or_wide >= 0.45 else 0.05
+            if abs(error) > urgent_err or (now - self._last_flip_t) >= min_dwell:
                 self._holding = desired_hold
                 self._last_flip_t = now
 

@@ -111,6 +111,21 @@ class BarDetector(ABC):
             run_sat = float(sat[:, rs : re + 1].mean())
             if (run_lum - dark_lum) < 34.0 and run_sat < 38.0:
                 continue
+            # Reject noisy water splashes / glowing character effects: real UI bar has
+            # smooth interior luminance AND a crisp horizontal top/bottom boundary inside ROI!
+            hb_a = lum.shape[0]
+            mid_y1 = max(0, hb_a // 4)
+            mid_y2 = max(mid_y1 + 2, (3 * hb_a) // 4)
+            if float(lum[mid_y1:mid_y2, rs : re + 1].std(axis=0).mean()) > 16.0:
+                continue
+            top_edge_h = max(2, int(h * 0.18))
+            bot_edge_y = min(h - 2, int(h * 0.82))
+            t_sl = frame_rgb[:top_edge_h, rs : re + 1].astype(np.float32)
+            b_sl = frame_rgb[bot_edge_y:, rs : re + 1].astype(np.float32)
+            top_edge_lum = float((0.299 * t_sl[:, :, 0] + 0.587 * t_sl[:, :, 1] + 0.114 * t_sl[:, :, 2]).mean())
+            bot_edge_lum = float((0.299 * b_sl[:, :, 0] + 0.587 * b_sl[:, :, 1] + 0.114 * b_sl[:, :, 2]).mean())
+            if (run_lum - min(top_edge_lum, bot_edge_lum)) < 24.0:
+                continue
             # Require at least one immediate flanking margin to be dark track (rejects bright menus/water)
             fl = max(4, int(w * 0.04))
             l_dark = float(dark_cols[max(0, rs - fl) : rs].mean()) if rs >= 4 else 0.0
