@@ -98,34 +98,36 @@ class AppConfig:
                     **{k: v for k, v in roi_data.items() if k in roi_valid}
                 )
             cfg = cls(**filtered)
-            # Auto-upgrade legacy Turbo/Fast configs that clipped Fisch's post-catch cooldown or bite wait
+            # Auto-upgrade legacy Turbo/Fast/Medium configs whose cast_hold or recast_delay
+            # clipped Fisch's post-catch animation/cooldown ("ngedet / gagal cast").
             if cfg.speed_preset == "turbo" and (
                 (abs(cfg.cast_hold_sec - 0.20) < 0.01 and abs(cfg.recast_delay_sec - 0.52) < 0.01)
-                or (
-                    abs(cfg.cast_hold_sec - 0.28) < 0.01
-                    and abs(cfg.recast_delay_sec - 0.68) < 0.01
-                    and abs(cfg.wait_timeout_sec - 2.8) < 0.05
-                )
+                or (abs(cfg.cast_hold_sec - 0.28) < 0.01 and abs(cfg.recast_delay_sec - 0.68) < 0.01)
             ):
-                cfg.cast_hold_sec = 0.28
-                cfg.recast_delay_sec = 0.68
-                cfg.wait_timeout_sec = 3.6
-                cfg.post_cast_delay_sec = 0.08
+                cfg.cast_hold_sec = 0.42
+                cfg.recast_delay_sec = 0.82
+                cfg.wait_timeout_sec = 3.4
+                cfg.post_cast_delay_sec = 0.18
                 cfg.reel_end_grace_sec = 0.35
                 cfg.save(target)
             elif cfg.speed_preset == "fast" and (
                 (abs(cfg.cast_hold_sec - 0.22) < 0.01 and abs(cfg.recast_delay_sec - 0.58) < 0.01)
-                or (
-                    abs(cfg.cast_hold_sec - 0.32) < 0.01
-                    and abs(cfg.recast_delay_sec - 0.75) < 0.01
-                    and abs(cfg.wait_timeout_sec - 3.5) < 0.05
-                )
+                or (abs(cfg.cast_hold_sec - 0.32) < 0.01 and abs(cfg.recast_delay_sec - 0.75) < 0.01)
             ):
-                cfg.cast_hold_sec = 0.32
-                cfg.recast_delay_sec = 0.75
+                cfg.cast_hold_sec = 0.46
+                cfg.recast_delay_sec = 0.90
                 cfg.wait_timeout_sec = 4.2
-                cfg.post_cast_delay_sec = 0.08
+                cfg.post_cast_delay_sec = 0.20
                 cfg.reel_end_grace_sec = 0.38
+                cfg.save(target)
+            elif cfg.speed_preset == "medium" and (
+                abs(cfg.cast_hold_sec - 0.45) < 0.01 and abs(cfg.recast_delay_sec - 0.80) < 0.01
+            ):
+                cfg.cast_hold_sec = 0.52
+                cfg.recast_delay_sec = 1.00
+                cfg.wait_timeout_sec = 6.0
+                cfg.post_cast_delay_sec = 0.22
+                cfg.reel_end_grace_sec = 0.45
                 cfg.save(target)
             return cfg
         except Exception:

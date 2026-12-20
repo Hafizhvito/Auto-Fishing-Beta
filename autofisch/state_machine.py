@@ -337,6 +337,7 @@ class FishingBot:
         stuck_hold_val: Optional[bool] = None
         stuck_since_t: float = 0.0
         stuck_start_bar: Optional[float] = None
+        stuck_start_vel: float = 0.0
         last_reclick_t: float = 0.0
         last_good_bar_c: Optional[float] = None
         last_good_bar_w: Optional[float] = None
@@ -346,6 +347,7 @@ class FishingBot:
         frozen_reclick_streak: int = 0
         first_cycle: bool = True
         lmb_desync_frames: int = 0
+        confirm_bar_w: Optional[float] = None
 
         begin_high_res_timer()
         try:
@@ -472,6 +474,7 @@ class FishingBot:
                             detector.set_reeling(True)
                             stuck_hold_val = None
                             stuck_start_bar = None
+                            stuck_start_vel = 0.0
                             lmb_desync_frames = 0
                             frozen_reclick_streak = 0
                             last_good_bar_c = det.bar_center
@@ -489,10 +492,11 @@ class FishingBot:
                         # Make sure Roblox is focused & cursor is inside safe center viewport
                         # (away from Chat, Leaderboard, Topbar, Hotbar, and Auto-FISCH GUI)
                         ensure_roblox_cast_ready(roblox_rect)
-                        # Guaranteed clean rising edge (>=2 full 60 FPS Roblox frames) before cast
+                        # Guaranteed clean UP->DOWN rising edge (~3 full 60 FPS Roblox frames)
+                        # so Roblox's Tool.Activated ALWAYS registers the cast cleanly.
                         mouse_up()
                         self._mouse_is_down = False
-                        if not self._sleep_interruptible(0.035, stop_ev):
+                        if not self._sleep_interruptible(0.045, stop_ev):
                             break
 
                         self._set_telemetry(
@@ -510,6 +514,17 @@ class FishingBot:
                         if not self._sleep_interruptible(self.config.cast_hold_sec, stop_ev):
                             break
                         self._set_mouse(False)
+                        self._set_telemetry(
+                            run_id=run_id,
+                            state=BotState.CASTING,
+                            fps=fps_val,
+                            holding_mouse=False,
+                            roi_rect=roi_tuple,
+                            roblox_found=roblox_rect is not None,
+                            detection=det,
+                            control=None,
+                            message="Melempar umpan...",
+                        )
                         if not self._sleep_interruptible(self.config.post_cast_delay_sec, stop_ev):
                             break
 
@@ -520,11 +535,20 @@ class FishingBot:
                         continue
 
                     elif state == BotState.WAITING:
-                        # Require 3 consecutive frames (~30ms) with fish + bar so the
-                        # entrance slide-in finishes before the first REELING click fires
+                        # Confirm 2 consistent frames (or 3 if sliver/width jumped) so entrance
+                        # slide-in slivers are rejected WITHOUT letting fast-spawning fish run
+                        # out of the bar while holding mouse_up (preserves Perfect Catch!).
                         if det.fish_detected and det.bar_detected:
+                            cur_bw = det.bar_width if det.bar_width is not None else 0.0
+                            bw_stable = (
+                                confirm_bar_w is not None
+                                and cur_bw >= 0.06
+                                and abs(cur_bw - confirm_bar_w) <= 0.12
+                            )
                             confirm_frames += 1
-                            if confirm_frames >= 3:
+                            confirm_bar_w = cur_bw
+                            need_frames = 2 if (bw_stable and confirm_frames >= 2) else 3
+                            if confirm_frames >= need_frames:
                                 exited_nav = self._exit_ui_navigation()
                                 if exited_nav:
                                     # Brief settle pause so Roblox finishes closing UI Nav
@@ -532,13 +556,12 @@ class FishingBot:
                                     if not self._sleep_interruptible(0.04, stop_ev):
                                         break
                                 ensure_roblox_cast_ready(roblox_rect)
-                                mouse_up()
-                                self._mouse_is_down = False
                                 detector.reset()
                                 detector.set_reeling(True)
                                 self._controller.reset()
                                 stuck_hold_val = None
                                 stuck_start_bar = None
+                                stuck_start_vel = 0.0
                                 lmb_desync_frames = 0
                                 frozen_reclick_streak = 0
                                 last_good_bar_c = det.bar_center
@@ -551,9 +574,15 @@ class FishingBot:
                                 last_seen_bar = now_enter
                                 last_seen_fish = now_enter
                                 last_fish_moved_t = now_enter
+                                confirm_bar_w = None
+                                # Fire the first REELING control decision IMMEDIATELY so
+                                # a fish spawning far right never loses 1-2 extra frames!
+                                ctrl0 = self._controller.update(det, now_enter)
+                                self._set_mouse(ctrl0.hold_mouse)
                                 continue
                         else:
                             confirm_frames = 0
+                            confirm_bar_w = None
 
                         # Optional Auto-Shake (off by default for 100% lure rods)
                         shake_mode = self.config.auto_shake_mode
@@ -623,7 +652,7 @@ class FishingBot:
                         # would hold LMB after the catch ends and cause stuttered/missed casts!
                         anomaly_rescued = False
                         if not det.bar_detected and not det.metronome_active:
-                            if det.fish_detected or (now - last_seen_bar) < 0.25:
+                            if (now - last_seen_bar) >= 0.08 and (det.fish_detected or (now - last_seen_bar) < 0.25):
                                 ab = detector.detect_anomaly_bar(
                                     frame_rgb, last_good_bar_c, last_good_bar_w
                                 )
@@ -643,11 +672,11 @@ class FishingBot:
                                             det.fish_detected = True
                                             det.fish_confidence = 0.40
 
-                        if det.fish_detected and (det.bar_detected or det.fish_confidence >= 0.55):
+                        if det.fish_detected and (det.bar_detected or det.fish_confidence >= 0.45):
                             last_seen_fish = now
                             if det.fish_x is not None:
                                 last_good_fish_x = det.fish_x
-                                if det.fish_confidence >= 0.55:
+                                if det.fish_confidence >= 0.45:
                                     if fish_move_anchor_x is None:
                                         fish_move_anchor_x = det.fish_x
                                     elif abs(det.fish_x - fish_move_anchor_x) >= 0.008:
@@ -686,8 +715,8 @@ class FishingBot:
                                 (not det.bar_detected)
                                 and (not det.fish_detected)
                                 and (not det.metronome_active)
-                                and (now - last_seen_bar) >= 0.08
-                                and (now - last_seen_fish) >= 0.08
+                                and (now - last_seen_bar) >= 0.18
+                                and (now - last_seen_fish) >= 0.18
                             )
                             if both_vanished_cleanly:
                                 self._set_mouse(False)
@@ -750,6 +779,7 @@ class FishingBot:
                                     stuck_hold_val = want_r
                                     stuck_since_t = now
                                     stuck_start_bar = bc
+                                    stuck_start_vel = ctrl.bar_vel
                                     if not strong_intent:
                                         frozen_reclick_streak = 0
                                 else:
@@ -758,9 +788,20 @@ class FishingBot:
                                         if want_r
                                         else (stuck_start_bar - bc)
                                     )
-                                    if progress >= 0.010:
+                                    # Real Fisch bars accelerate around ~0.73 track/s^2, so after
+                                    # a wall bounce or reversal the bar keeps moving OPPOSITE for
+                                    # ~0.3-0.45s WHILE properly decelerating! If velocity is already
+                                    # gaining in `want_r`, Roblox 100% received our click — NEVER
+                                    # fire a false re-click (which releases LMB & drops left!).
+                                    vel_gain = (
+                                        (ctrl.bar_vel - stuck_start_vel)
+                                        if want_r
+                                        else (stuck_start_vel - ctrl.bar_vel)
+                                    )
+                                    if progress >= 0.010 or vel_gain >= 0.055:
                                         stuck_since_t = now
                                         stuck_start_bar = bc
+                                        stuck_start_vel = ctrl.bar_vel
                                         frozen_reclick_streak = 0
                                     elif progress >= 0.003:
                                         # Slow/heavy bar debuff IS creeping in the right direction:
@@ -771,6 +812,7 @@ class FishingBot:
                                             self._controller.notify_watchdog_reclick(now)
                                             stuck_since_t = now
                                             stuck_start_bar = bc
+                                            stuck_start_vel = ctrl.bar_vel
                                             last_reclick_t = now
                                             reclicked = True
                                     else:
@@ -787,9 +829,11 @@ class FishingBot:
                                         if (now - stuck_since_t) >= wait_lim and (now - last_reclick_t) >= cd_lim:
                                             self._force_reclick_mouse(ctrl.hold_mouse, roblox_rect)
                                             self._controller.notify_watchdog_reclick(now)
-                                            self._controller._bar_vel = 0.0
+                                            if abs(ctrl.bar_vel) < 0.05:
+                                                self._controller._bar_vel = 0.0
                                             stuck_since_t = now
                                             stuck_start_bar = bc
+                                            stuck_start_vel = self._controller._bar_vel
                                             last_reclick_t = now
                                             frozen_reclick_streak += 1
                                             reclicked = True

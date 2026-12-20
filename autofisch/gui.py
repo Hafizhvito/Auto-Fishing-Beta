@@ -39,10 +39,10 @@ PID_PRESETS = {
 
 # (key, label): (cast_hold, recast_delay, wait_timeout, post_cast, reel_grace)
 SPEED_PRESETS = {
-    "turbo": ("Turbo (Ultra Cepat)", (0.28, 0.68, 3.6, 0.08, 0.35)),
-    "fast": ("Fast (Ngebut / Lure 100%)", (0.32, 0.75, 4.2, 0.08, 0.38)),
-    "medium": ("Medium (Seimbang)", (0.45, 0.80, 6.0, 0.10, 0.45)),
-    "slow": ("Slow (Santai / Anti-Lag)", (0.75, 1.25, 10.0, 0.15, 0.60)),
+    "turbo": ("Turbo (Ultra Cepat)", (0.42, 0.82, 3.4, 0.18, 0.35)),
+    "fast": ("Fast (Ngebut / Lure 100%)", (0.46, 0.90, 4.2, 0.20, 0.38)),
+    "medium": ("Medium (Seimbang)", (0.52, 1.00, 6.0, 0.22, 0.45)),
+    "slow": ("Slow (Santai / Anti-Lag)", (0.75, 1.30, 10.0, 0.25, 0.60)),
 }
 SPEED_LABEL_TO_KEY = {label: key for key, (label, _) in SPEED_PRESETS.items()}
 

@@ -275,26 +275,48 @@ class NormalWhiteBarDetector(BarDetector):
 
         # ------------------------------------------------------------------
         # 0. Track sanity check + exact vertical/horizontal track interior:
-        #    Locate the real jet-black + pure-white track interior [tx_l..tx_r]
-        #    and [track_y1..track_y2] FIRST so slate-blue ocean water outside
-        #    or above the track (RGB ~[93,100,119], 100% identical to fish pill!)
-        #    can NEVER hijack fish_x to the far-left edge ("mentok kiri")!
+        #    Locate the real dark + pure-white track interior [tx_l..tx_r]
+        #    and [track_y1..track_y2] FIRST so:
+        #    (a) slate-blue ocean water outside/above the track (RGB ~[93,100,119])
+        #        can NEVER hijack fish_x to the far-left edge ("mentok kiri"), AND
+        #    (b) red/blue/fog/sunset tinted dark tracks still lock cleanly instead
+        #        of dropping detection ("ga kedetek")!
         # ------------------------------------------------------------------
-        my1, my2 = int(h * 0.14), int(h * 0.94)
+        my1, my2 = int(h * 0.10), int(h * 0.94)
         mr, mg, mb = r[my1:my2], g[my1:my2], b[my1:my2]
         mcmax = np.maximum(np.maximum(mr, mg), mb)
         mcmin = np.minimum(np.minimum(mr, mg), mb)
-        pure_black_mid = (mr <= 32) & (mg <= 32) & (mb <= 40)
-        pure_white_mid = (mr >= 210) & (mg >= 210) & (mb >= 210) & ((mcmax - mcmin) <= 34)
+        mlum = (mr.astype(np.int16) + mg.astype(np.int16) + mb.astype(np.int16)) // 3
+        pure_black_mid = (mr <= 32) & (mg <= 32) & (mb <= 42)
+        pure_white_mid = (mr >= 204) & (mg >= 204) & (mb >= 204) & ((mcmax - mcmin) <= 40)
+        # Fisch's track bar is ~80% translucent black, so bright grounds behind it tint
+        # the dark track (e.g. pink floor -> [55,20,26] lum=34 sat=35, yellow flower ->
+        # [59,59,0] lum=39 sat=59, blue flower -> [59,48,58] lum=55). When a crisp bright
+        # white bar is present (>=3% of mid band), accept translucent dark track pixels
+        # (lum<=62, cmax<=85) so normal white bars NEVER drop into Anti-Anomali!
+        # Empty docks/water (pw~0.005) & ocean water [93,100,119] (lum=104) stay 100% rejected.
+        pw_frac = float(pure_white_mid.mean())
+        allow_tinted_dark = (pw_frac >= 0.03) and (
+            bool(self._in_reel) or (float((mlum <= 48).mean()) >= 0.25)
+        )
+        if allow_tinted_dark:
+            # Stricter ceiling in WAITING (lum<=46, cmax<=72) so bright UI/text stays 0% FP
+            t_lum_lim = 62 if self._in_reel else 46
+            t_max_lim = 85 if self._in_reel else 72
+            dark_track_mid = pure_black_mid | ((mlum <= t_lum_lim) & (mcmax <= t_max_lim))
+        else:
+            t_lum_lim = 32
+            t_max_lim = 42
+            dark_track_mid = pure_black_mid
         dim_bar_mid = (
             (mr >= 36) & (mg >= 34) & (mb >= 26)
-            & (mcmax <= 212)
-            & ((mcmax - mcmin) <= 52)
+            & (mcmax <= 215)
+            & ((mcmax - mcmin) <= 55)
         )
-        # Find genuine horizontal track rows (jet-black + white, or + dimmed during REELING)
-        row_track_lit = (pure_black_mid | pure_white_mid).mean(axis=1)
-        row_track_any = (pure_black_mid | pure_white_mid | dim_bar_mid).mean(axis=1)
-        row_black = pure_black_mid.mean(axis=1)
+        # Find genuine horizontal track rows (dark + white, or + dimmed during REELING)
+        row_track_lit = (dark_track_mid | pure_white_mid).mean(axis=1)
+        row_track_any = (dark_track_mid | pure_white_mid | dim_bar_mid).mean(axis=1)
+        row_black = dark_track_mid.mean(axis=1)
         min_track_rows = max(8, min(16, int((my2 - my1) * 0.22)))
         if self._in_reel:
             t_row_mask = (row_track_any >= 0.45) & (row_black >= 0.04)
@@ -313,30 +335,28 @@ class NormalWhiteBarDetector(BarDetector):
         track_y1 = my1 + best_ty[0]
         track_y2 = my1 + best_ty[1]  # inclusive
 
-        # Exact horizontal bounds [tx_l..tx_r] strictly from pure-black + pure-white
-        # columns inside track_y1..track_y2 (NEVER includes slate-blue water outside!)
-        tb_band = (
-            (r[track_y1 : track_y2 + 1] <= 32)
-            & (g[track_y1 : track_y2 + 1] <= 32)
-            & (b[track_y1 : track_y2 + 1] <= 40)
-        ) | (
-            (r[track_y1 : track_y2 + 1] >= 210)
-            & (g[track_y1 : track_y2 + 1] >= 210)
-            & (b[track_y1 : track_y2 + 1] >= 210)
-            & (
-                (
-                    np.maximum(
-                        np.maximum(r[track_y1 : track_y2 + 1], g[track_y1 : track_y2 + 1]),
-                        b[track_y1 : track_y2 + 1],
-                    )
-                    - np.minimum(
-                        np.minimum(r[track_y1 : track_y2 + 1], g[track_y1 : track_y2 + 1]),
-                        b[track_y1 : track_y2 + 1],
-                    )
-                )
-                <= 34
-            )
+        # Exact horizontal bounds [tx_l..tx_r] strictly from dark + white columns
+        # inside track_y1..track_y2. Explicitly exclude slate-blue fish/water pixels
+        # (e.g. ocean [40,50,65]) from tinted tr_dark so [tx_l..tx_r] can NEVER leak
+        # outside the track border and hijack fish_x to x=0.003 ("mentok kiri")!
+        tr_r = r[track_y1 : track_y2 + 1]
+        tr_g = g[track_y1 : track_y2 + 1]
+        tr_b = b[track_y1 : track_y2 + 1]
+        tr_cmax = np.maximum(np.maximum(tr_r, tr_g), tr_b)
+        tr_cmin = np.minimum(np.minimum(tr_r, tr_g), tr_b)
+        tr_lum = (tr_r.astype(np.int16) + tr_g.astype(np.int16) + tr_b.astype(np.int16)) // 3
+        tr_slate_water = (
+            (tr_r >= 34) & (tr_r <= 116)
+            & (tr_g >= 42) & (tr_g <= 122)
+            & (tr_b >= 56) & (tr_b <= 144)
+            & ((tr_b - tr_r) >= 7)
+            & ((tr_b - tr_g) >= 2)
         )
+        tr_dark = (tr_r <= 32) & (tr_g <= 32) & (tr_b <= 42)
+        if allow_tinted_dark:
+            tr_dark = tr_dark | ((tr_lum <= t_lum_lim) & (tr_cmax <= t_max_lim) & (~tr_slate_water))
+        tr_white = (tr_r >= 204) & (tr_g >= 204) & (tr_b >= 204) & ((tr_cmax - tr_cmin) <= 40)
+        tb_band = tr_dark | tr_white
         strict_tb_cols = tb_band.mean(axis=0) >= 0.40
         tb_xs = np.where(strict_tb_cols)[0]
         if len(tb_xs) >= max(24, int(w * 0.25)):
@@ -348,15 +368,16 @@ class NormalWhiteBarDetector(BarDetector):
 
         # ------------------------------------------------------------------
         # 1. Detect fish vertical indicator line (slate-blue ~ RGB 67, 72, 91)
-        #    STRICTLY inside [tx_l..tx_r] and [track_y1-4..track_y2+4], AND
+        #    STRICTLY inside [tx_l..tx_r] and [track_y1..track_y2], AND
         #    strictly a NARROW vertical pill (<= 2.8% W) — 100% immune to
         #    slate-blue ocean water / stone floors outside or above the track!
+        #    Broadened tint tolerance handles sun/night/red/blue biome lighting.
         # ------------------------------------------------------------------
         fish_mask = (
-            (r >= 40) & (r <= 108)
-            & (g >= 46) & (g <= 116)
-            & (b >= 62) & (b <= 136)
-            & ((b - r) >= 8)
+            (r >= 40) & (r <= 116)
+            & (g >= 46) & (g <= 122)
+            & (b >= 62) & (b <= 144)
+            & ((b - r) >= 7)
             & ((b - g) >= 2)
             & ((g - r) >= -2)
         )
@@ -375,7 +396,7 @@ class NormalWhiteBarDetector(BarDetector):
         # Reject wide slate-blue patches (> 2.8% of ROI width) — real fish pill is narrow (~4-10px)!
         min_fish_height = max(4.0, f_band_h * 0.36)
         max_pill_w = max(14, int(w * 0.028))
-        wide_mask = fish_col_counts >= max(4.0, f_band_h * 0.45)
+        wide_mask = fish_col_counts >= max(4.0, f_band_h * 0.55)
         for rs, re in self._find_contiguous_runs(wide_mask):
             if (re - rs + 1) > max_pill_w:
                 fish_col_counts[rs : re + 1] = 0.0
@@ -410,12 +431,12 @@ class NormalWhiteBarDetector(BarDetector):
             else:
                 fish_px = float(peak_x)
             cand_fish_x = fish_px / max(1.0, float(w - 1))
-            # Glitch guard: if fish suddenly teleports >28% in 1 frame with weak confidence
-            # (e.g. from a slash effect), wait 1 confirmation frame before jumping.
+            # Glitch guard: if fish suddenly teleports >28% in 1 frame with weak/medium
+            # confidence (e.g. from a slash effect), wait 1 confirmation frame before jumping.
             if (
                 self._last_fish_x is not None
                 and abs(cand_fish_x - self._last_fish_x) > 0.28
-                and fish_conf < 0.65
+                and fish_conf < 0.78
             ):
                 if (
                     self._pending_fish_jump is not None
@@ -459,10 +480,10 @@ class NormalWhiteBarDetector(BarDetector):
             candidates = [run for run in row_runs if (run[1] - run[0] + 1) >= min_band_h]
             if candidates:
                 if fish_detected:
-                    fish_rows = np.where(fish_mask[:, peak_x])[0]
-                    target_y = float(fish_rows.mean()) if len(fish_rows) > 0 else h * 0.55
+                    fish_rows = np.where(fish_mask[track_y1 : track_y2 + 1, peak_x])[0] + track_y1
+                    target_y = float(fish_rows.mean()) if len(fish_rows) > 0 else 0.5 * (track_y1 + track_y2)
                 else:
-                    target_y = h * 0.55
+                    target_y = 0.5 * (track_y1 + track_y2)
 
                 bar_band = min(
                     candidates,
@@ -509,25 +530,31 @@ class NormalWhiteBarDetector(BarDetector):
 
         # Stage B: Dimmed bar fallback when fish moves OUTSIDE the bar!
         # In Roblox Fisch, the white bar dims to uniform warm-gray (~[76,69,54]) on
-        # the pure-black track ([5,5,8]) whenever the fish leaves the bar.
+        # the dark track ([5..15]) whenever the fish leaves the bar.
+        # ALWAYS search strictly inside the detected [track_y1..track_y2] band
+        # (NEVER fall back to arbitrary 32%..92% rows which mix sky/ocean + borders!).
         if best_run is None and (fish_detected or self._known_bar_width is not None):
-            if self._last_bar_band is not None:
-                dy1, dy2 = self._last_bar_band
-            else:
-                dy1, dy2 = max(0, int(h * 0.32)), min(h - 1, int(h * 0.92))
-            if (dy2 - dy1 + 1) >= max(10, int(h * 0.28)):
+            dy1, dy2 = track_y1, track_y2
+            t_bh = dy2 - dy1 + 1
+            if t_bh >= 12:
+                dtrim = max(2, int(t_bh * 0.14))
+                dy1 += dtrim
+                dy2 -= dtrim
+            if (dy2 - dy1 + 1) >= max(8, int(h * 0.18)):
                 dr = r[dy1 : dy2 + 1]
                 dg = g[dy1 : dy2 + 1]
                 db_c = b[dy1 : dy2 + 1]
                 dcmax = c_max[dy1 : dy2 + 1]
                 dcmin = c_min[dy1 : dy2 + 1]
+                dlum = (dr.astype(np.int16) + dg.astype(np.int16) + db_c.astype(np.int16)) // 3
 
-                # Require a genuine jet-black track outside the dimmed bar
-                blk_cols = (
-                    ((dr <= 32) & (dg <= 32) & (db_c <= 42)).mean(axis=0) >= 0.60
-                ).sum()
-                if int(blk_cols) >= max(24, int(w * 0.05)):
-                    # Dimmed bar is translucent neutral/warm gray (brighter than black track,
+                # Require a genuine dark track outside the dimmed bar
+                d_dark = (dr <= 32) & (dg <= 32) & (db_c <= 42)
+                if allow_tinted_dark:
+                    d_dark = d_dark | ((dlum <= t_lum_lim) & (dcmax <= t_max_lim))
+                blk_cols = (d_dark.mean(axis=0) >= 0.55).sum()
+                if int(blk_cols) >= max(20, int(w * 0.04)):
+                    # Dimmed bar is translucent neutral/warm gray (brighter than dark track,
                     # dimmer than full white), excluding the slate-blue fish pill outside it!
                     dim_mask = (
                         (~fish_mask[dy1 : dy2 + 1])
@@ -536,29 +563,27 @@ class NormalWhiteBarDetector(BarDetector):
                         & ((dcmax - dcmin) <= 55)
                     )
                     dim_ratio = dim_mask.mean(axis=0)
-                    # Check outer rows (top 25% + bottom 25%, arrow-free) for smooth UI fill
+                    # Check smooth vertical uniformity on interior rows (skip 2px black rim & mid arrow)
                     dh = dim_mask.shape[0]
-                    oh = max(3, int(dh * 0.25))
-                    outer_lum = (
-                        (dr[:oh] + dg[:oh] + db_c[:oh]).astype(np.float32) / 3.0
-                    )
+                    oh = max(2, int(dh * 0.25))
+                    outer_lum = dlum[:oh].astype(np.float32)
                     outer_std = outer_lum.std(axis=0)
-                    dim_cols = (dim_ratio >= 0.58) & (outer_std <= 24.0)
+                    dim_cols = (dim_ratio >= 0.55) & (outer_std <= 28.0)
                     # Restrict dimmed bar strictly inside the horizontal track [tx_l..tx_r]
                     # so ocean water outside the track edges can NEVER spoof a dimmed bar!
                     if tx_l > 0:
                         dim_cols[:tx_l] = False
                     if tx_r + 1 < w:
                         dim_cols[tx_r + 1 :] = False
-                    # Bridge tiny internal arrow/slit gap without merging outside fish pill
-                    dim_cols = self._bridge_small_gaps(dim_cols, max_gap=max(3, int(w * 0.01)))
+                    # Bridge internal <- -> arrow gap cleanly without merging outside fish pill
+                    dim_cols = self._bridge_small_gaps(dim_cols, max_gap=max(5, int(w * 0.022)))
                     d_runs = self._find_contiguous_runs(dim_cols)
                     min_bar_w = max(8, int(w * 0.014))
                     valid_dim = [
                         run
                         for run in d_runs
                         if min_bar_w <= (run[1] - run[0] + 1) < int(w * 0.95)
-                        and float(np.percentile(dim_ratio[run[0] : run[1] + 1], 70)) >= 0.70
+                        and float(np.percentile(dim_ratio[run[0] : run[1] + 1], 70)) >= 0.65
                     ]
                     if valid_dim:
                         best_run = max(valid_dim, key=lambda run: run[1] - run[0])
@@ -650,6 +675,59 @@ class NormalWhiteBarDetector(BarDetector):
                 if abs(self._last_bar_center - (fish_x or 0.5)) < 0.06:
                     bar_center = fish_x
                     bar_width = self._known_bar_width
+
+        # Stage 1B: Lighting-invariant slit-through-white-bar fish rescue!
+        # Only runs when fish_mask misses while a solid white bar is detected.
+        # In Fisch, the dark track + white bar ALWAYS has sharp contrast right above/below
+        # if it's a real bar (rejects arbitrary bright white UI popups like c8 f68!).
+        if (not fish_detected) and best_run is not None and bar_band is not None:
+            by1, by2 = bar_band
+            bh_s = max(1, by2 - by1 + 1)
+            sl_l = max(tx_l, best_run[0] + 2)
+            sl_r = min(tx_r + 1, best_run[1] - 1)
+            if (sl_r - sl_l) >= 12 and bh_s >= 10:
+                non_w = (~white_mask[by1 : by2 + 1, sl_l:sl_r]).mean(axis=0)
+                # Real fish pill cuts BOTH top & bottom of the bar (unlike <- -> center arrows!)
+                rim_h = max(2, int(bh_s * 0.25))
+                top_nw = (~white_mask[by1 : by1 + rim_h, sl_l:sl_r]).mean(axis=0)
+                bot_nw = (~white_mask[by2 + 1 - rim_h : by2 + 1, sl_l:sl_r]).mean(axis=0)
+                slit_m = (non_w >= 0.65) & (top_nw >= 0.55) & (bot_nw >= 0.55)
+                slit_runs = [
+                    sr for sr in self._find_contiguous_runs(slit_m)
+                    if 2 <= (sr[1] - sr[0] + 1) <= max(14, int(w * 0.025))
+                ]
+                if slit_runs:
+                    if self._last_fish_x is not None:
+                        best_sr = min(
+                            slit_runs,
+                            key=lambda sr: abs(((sl_l + 0.5 * (sr[0] + sr[1])) / max(1.0, float(w - 1))) - self._last_fish_x),
+                        )
+                    else:
+                        best_sr = max(
+                            slit_runs,
+                            key=lambda sr: float(non_w[sr[0] : sr[1] + 1].mean()),
+                        )
+                    s_px = sl_l + 0.5 * (best_sr[0] + best_sr[1])
+                    fish_x = s_px / max(1.0, float(w - 1))
+                    fish_detected = True
+                    fish_conf = 0.72
+                    self._last_fish_x = fish_x
+                    self._fish_miss_frames = 0
+                    self._pending_fish_jump = None
+
+        # Verify true dark track framing when using translucent-tinted dark track
+        # (prevents any bright white splash/UI like c8 f68 from passing as active!)
+        if allow_tinted_dark and bar_detected and best_run is not None:
+            fl_r = max(0, best_run[0])
+            fl_l = max(0, w - 1 - best_run[1])
+            flank_dark = 0.0
+            if fl_r >= 8:
+                flank_dark = max(flank_dark, float(dark_track_mid[:, :fl_r].mean()))
+            if fl_l >= 8:
+                flank_dark = max(flank_dark, float(dark_track_mid[:, best_run[1] + 1 :].mean()))
+            if flank_dark < 0.35 and float(pure_black_mid.mean()) < 0.04:
+                bar_detected = False
+                bar_left = bar_right = bar_center = bar_width = None
 
         # Check dark track background sanity to avoid false triggers on bright UI menus.
         # NOTE: Never treat bar_detected alone as active (bright white text/catch popups

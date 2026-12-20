@@ -198,11 +198,11 @@ class ReelController:
 
         bar_w = det.bar_width if det.bar_width is not None else 0.14
         blind_tracking = False
-        # ONLY enter blind-tracking if a REAL detector fish hit (conf >= 0.55) is
+        # ONLY enter blind-tracking if a REAL detector fish hit (conf >= 0.45) is
         # visibly present on screen (genuine invisible/blinking boss passive).
         # NEVER activate after a catch ends or on low-confidence fallback hits!
         fish_alive_for_blind = (
-            det.fish_detected and det.fish_confidence >= 0.55
+            det.fish_detected and det.fish_confidence >= 0.45
         ) or (
             self._blind_bar_c is not None
             and self._last_fresh_fish_t is not None
@@ -217,7 +217,7 @@ class ReelController:
             fish_alive_for_blind
             and self._prev_bar is not None
             and self._last_good_bar_t is not None
-            and (now - self._last_good_bar_t) >= 0.06
+            and (now - self._last_good_bar_t) >= 0.10
         ):
             # Bar genuinely vanished (invisible/blinking boss passive) -> conservative drift
             blind_tracking = True
@@ -228,7 +228,7 @@ class ReelController:
             dt_bl = max(0.0, min(0.05, now - (self._blind_last_t or now)))
             self._blind_last_t = now
             if dt_bl > 0.0:
-                a_bl = max(1.0, min(2.8, self._est_bar_accel * 0.85))
+                a_bl = max(0.65, min(2.8, self._est_bar_accel * 0.85))
                 push_dir = -1.0 if self._controls_inverted else 1.0
                 acc_dir = push_dir if self._holding else -push_dir
                 self._blind_vel = (self._blind_vel + acc_dir * a_bl * dt_bl) * (0.94 ** (dt_bl * 60.0))
@@ -305,8 +305,9 @@ class ReelController:
                         signed_acc = inst_acc * expected_sign
                         signed_vel = self._bar_vel * expected_sign
                         # Learn real bar acceleration magnitude for slippery/heavy auto-damping
-                        if signed_acc >= 0.70 and abs(inst_acc) <= 8.0:
-                            self._est_bar_accel = 0.90 * self._est_bar_accel + 0.10 * min(5.5, max(1.2, signed_acc))
+                        # (real Fisch bars measure ~0.73 track-widths/s^2 up to ~2.5+ on fast rods!)
+                        if signed_acc >= 0.35 and abs(inst_acc) <= 8.0:
+                            self._est_bar_accel = 0.90 * self._est_bar_accel + 0.10 * min(5.5, max(0.65, signed_acc))
 
                         # Strict physics-proven Inverted Control detector:
                         # Only accumulates when steady >=0.14s away from walls AND bar is BOTH
@@ -658,9 +659,11 @@ class ReelController:
             kp_eff = self.config.kp * narrow_kp_boost
 
         # Calibrated quadratic stopping distance: arrives fast & brakes right on target!
-        a_phys = max(1.5, min(4.2, self._est_bar_accel))
+        # Lower floor (0.70) matches real measured Fisch bar physics (~0.73 track/s^2)
+        # so high-speed chases brake in time instead of slamming walls & bouncing left!
+        a_phys = max(0.70, min(4.2, self._est_bar_accel))
         stop_frac = 0.48 + 0.18 * crit_or_wide
-        brake_k = max(0.08, min(0.18, (stop_frac / (2.0 * a_phys)) * narrow_kd_boost))
+        brake_k = max(0.08, min(0.36, (stop_frac / (2.0 * a_phys)) * narrow_kd_boost))
 
         # Relative quadratic stopping brake reduces overshoot on fast fish jumps & bouncy bars
         rel_v = self._bar_vel - target_vel
